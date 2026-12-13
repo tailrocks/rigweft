@@ -24,11 +24,11 @@ dotfiles/                  files referenced by [dotfiles] entries (optional)
 .gitignore                 must cover miserc.local.toml
 ```
 
-An agent status line that lists subagents shows each subagent's model. Render a
-`claude-*` model id as the alias word, such as `sonnet`. Render any other
-provider id in full, minus a context suffix such as `[1m]`. Shortening another
-provider's id by its first dash gives the whole family one word, so a reader
-cannot tell `glm-5.4` from `glm-5.3-flash`.
+An agent status line that lists subagents shows each subagent's model. Render
+the model id without the vendor prefix and without a context suffix, such as
+`sonnet-5-5` or `glm-5.3-flash`. Never shorten an id to its first dash segment.
+That segment gives a whole family one word, so a reader cannot tell
+`glm-5.4` from `glm-5.3-flash`, or `claude-sonnet-4-5` from `claude-sonnet-5-5`.
 
 There is no separate manifest file. The few facts the engine needs about your
 repository live in special comments at the top of the config files themselves.
