@@ -19,10 +19,16 @@ Typical repository. Only `config.toml` is required; every other entry is optiona
 config.toml                shared mise settings; its #: header names the repository
 config.foundation.toml     a module (base)
 config.terminal.toml       a module
-bin/                       scripts referenced by hooks (optional)
+bin/                       scripts referenced by hooks, including agent status lines (optional)
 dotfiles/                  files referenced by [dotfiles] entries (optional)
 .gitignore                 must cover miserc.local.toml
 ```
+
+An agent status line that lists subagents shows each subagent's model. Render
+the model id exactly as the transcript reports it, context suffix included,
+such as `claude-sonnet-5-5` or `glm-5.3-flash[1m]`. Never shorten the id. Its
+first dash segment gives a whole family one word, so a reader cannot tell
+`glm-5.4[1m]` from `glm-5.3-flash[1m]`, or one `sonnet` version from another.
 
 There is no separate manifest file. The few facts the engine needs about your
 repository live in special comments at the top of the config files themselves.
