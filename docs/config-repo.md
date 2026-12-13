@@ -25,10 +25,10 @@ dotfiles/                  files referenced by [dotfiles] entries (optional)
 ```
 
 An agent status line that lists subagents shows each subagent's model. Render
-the model id without the vendor prefix and without a context suffix, such as
-`sonnet-5-5` or `glm-5.3-flash`. Never shorten an id to its first dash segment.
-That segment gives a whole family one word, so a reader cannot tell
-`glm-5.4` from `glm-5.3-flash`, or `claude-sonnet-4-5` from `claude-sonnet-5-5`.
+the model id exactly as the transcript reports it, context suffix included,
+such as `claude-sonnet-5-5` or `glm-5.3-flash[1m]`. Never shorten the id. Its
+first dash segment gives a whole family one word, so a reader cannot tell
+`glm-5.4[1m]` from `glm-5.3-flash[1m]`, or one `sonnet` version from another.
 
 There is no separate manifest file. The few facts the engine needs about your
 repository live in special comments at the top of the config files themselves.
