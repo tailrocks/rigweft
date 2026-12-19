@@ -374,10 +374,21 @@ impl App {
 
     fn checkpoint_response(&mut self, response: Response<CheckpointAction>) -> Outcome {
         let (out, actions) = response.into_parts();
-        actions.into_iter().fold(out, |_out, action| match action {
+        actions.into_iter().fold(out, |out, action| match action {
             CheckpointAction::Quit => {
                 self.exit_code = Some(crate::cli::EXIT_PARTIAL);
                 self.shell.quit = true;
+                Outcome::Changed
+            }
+            CheckpointAction::Skip => {
+                let Screen::Checkpoint(owner) = &self.screen else {
+                    return out;
+                };
+                for line in owner.state.exit_lines() {
+                    self.apply_follow_ups
+                        .push(crate::followup::FollowUp::CheckpointSkipped { line });
+                }
+                self.enter_result();
                 Outcome::Changed
             }
         })

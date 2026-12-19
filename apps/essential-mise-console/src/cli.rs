@@ -164,9 +164,9 @@ pub enum Commands {
 /// `google-accounts` actions.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum GoogleAccountsCommand {
-    /// Read the Accounts database and print the report.
+    /// Read the Accounts database and print what is missing. Exits 0 either way.
     Check {
-        /// Accept the JSON report. The report is always JSON.
+        /// Print the full report as JSON instead of sentences.
         #[arg(long)]
         json: bool,
         /// Comma-separated email addresses.
@@ -176,7 +176,7 @@ pub enum GoogleAccountsCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Wait on the terminal until Mail and Calendar are on.
+    /// Wait on the terminal until Mail and Calendar are on, or until you skip.
     Guide {
         /// Comma-separated email addresses.
         #[arg(long)]
@@ -294,16 +294,18 @@ pub fn run(backend: std::sync::Arc<dyn Backend>, cli: &Cli, out: &mut dyn std::i
 fn run_google_accounts(command: &GoogleAccountsCommand, out: &mut dyn std::io::Write) -> u8 {
     use crate::google_accounts;
     match command {
-        GoogleAccountsCommand::Check {
-            json: _,
-            accounts,
-            db,
-        } => {
+        GoogleAccountsCommand::Check { json, accounts, db } => {
             let Some(accounts) = accounts_arg(accounts) else {
                 return EXIT_ERROR;
             };
             let path = db.clone().unwrap_or_else(google_accounts::default_db_path);
             let report = google_accounts::check(&path, &accounts);
+            if !json {
+                for line in google_accounts::report_lines(&report) {
+                    let _ = writeln!(out, "{line}");
+                }
+                return EXIT_OK;
+            }
             match serde_json::to_string(&report) {
                 Ok(json) => {
                     let _ = writeln!(out, "{json}");

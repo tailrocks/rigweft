@@ -1,8 +1,8 @@
 //! Checkpoint after a successful apply.
 //!
 //! The screen stays on step 3 until `check --json` is exactly satisfied
-//! (`ok` is true and `status` is `"ok"`). Quit, Esc, and Ctrl+C ask first
-//! and then leave with exit 3. The check runs on a worker thread.
+//! (`ok` is true and `status` is `"ok"`), or until the person skips it for
+//! now. Quit, Esc, and Ctrl+C ask first and then leave with exit 3. The check runs on a worker thread.
 
 use std::path::PathBuf;
 
@@ -26,11 +26,13 @@ use crate::checkpoint::{self, CheckpointHandle, JobKind, JobOutput, Record, Repo
 
 const CONFIRM: WidgetId = WidgetId::of("emc.checkpoint.confirm");
 
-/// Leave the console. The app uses exit code 3.
+/// What the person chose on this screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckpointAction {
-    /// The confirm dialog was accepted.
+    /// The confirm dialog was accepted. The app leaves with exit code 3.
     Quit,
+    /// Leave the accounts for later and open Result, which lists them.
+    Skip,
 }
 
 enum PhaseState {
@@ -124,6 +126,14 @@ impl CheckpointScreen {
         matches!(&self.phase, PhaseState::Report(report) if report.gaps())
     }
 
+    /// A finished check that is not satisfied can be left for later. A
+    /// malformed line cannot: that is a config mistake, not a missing account.
+    pub(crate) fn can_skip(&self) -> bool {
+        self.accounts.is_some()
+            && self.worker.is_none()
+            && !matches!(self.phase, PhaseState::Checking)
+    }
+
     /// Apply a finished worker result. `true` means the report is exactly
     /// satisfied and the app should open Result.
     pub(crate) fn finish_job(&mut self, output: JobOutput) -> bool {
@@ -204,6 +214,9 @@ impl CheckpointOwner {
         if self.state.can_open() {
             hints.push(("o", "open the accounts pane".into()));
         }
+        if self.state.can_skip() {
+            hints.push(("s", "skip for now".into()));
+        }
         hints.push(("Esc", "leave (asks first)".into()));
         hints.push(("q", "quit (asks first)".into()));
         hints.push(("Ctrl+C", "quit (asks first)".into()));
@@ -228,6 +241,9 @@ impl CheckpointOwner {
         if key.is_char('o') {
             self.state.open();
             return Response::changed();
+        }
+        if key.is_char('s') && self.state.can_skip() {
+            return Response::emit(CheckpointAction::Skip);
         }
         if key.is_char('q') || key.is(KeyCode::Esc) || key.ctrl_char('c') {
             return self.arm_confirm(focus).into();

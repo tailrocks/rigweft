@@ -186,6 +186,25 @@ struct Scored {
     line: Option<String>,
 }
 
+/// Said when the person leaves the accounts for later.
+pub(crate) const SKIPPED: &str =
+    "Skipped for now. The accounts were not changed, and the next setup asks again.";
+
+/// The report for a person: the gap sentences, or one line when all is set.
+pub(crate) fn report_lines(report: &Report) -> Vec<String> {
+    if report.satisfied() {
+        return vec![format!(
+            "{TITLE}: Mail and Calendar are on for every account."
+        )];
+    }
+    let mut lines = vec![format!("{TITLE}:")];
+    if report.lines.is_empty() {
+        lines.push(crate::checkpoint::EMPTY_REPORT.to_string());
+    }
+    lines.extend(report.lines.iter().cloned());
+    lines
+}
+
 /// `$HOME/Library/Accounts/Accounts4.sqlite`.
 pub(crate) fn default_db_path() -> PathBuf {
     let mut path = std::env::var_os("HOME")
@@ -295,7 +314,11 @@ pub(crate) struct GuidePorts<'a> {
     pub(crate) stderr: &'a mut dyn Write,
 }
 
-/// Wait until the report is satisfied. Two consecutive EOFs exit 1.
+/// The word that ends [`guide`] without the accounts being set.
+const SKIP: &str = "skip";
+
+/// Wait until the report is satisfied, or until the person types [`SKIP`].
+/// Skipping changes nothing and is not remembered. Two consecutive EOFs exit 1.
 pub(crate) fn guide(db: &Path, accounts: &[String], ports: &mut GuidePorts<'_>) -> u8 {
     let mut opened = false;
     let mut open_error: Option<String> = None;
@@ -324,8 +347,13 @@ pub(crate) fn guide(db: &Path, accounts: &[String], ports: &mut GuidePorts<'_>) 
                 }
                 Ok(Some(line)) => {
                     eofs = 0;
-                    if line.trim().is_empty() {
+                    let answer = line.trim();
+                    if answer.is_empty() {
                         break;
+                    }
+                    if answer.eq_ignore_ascii_case(SKIP) {
+                        let _ = writeln!(ports.stdout, "{SKIPPED}");
+                        return 0;
                     }
                     write_prompt(ports.stdout, &report, open_error.as_deref());
                 }
@@ -903,7 +931,10 @@ fn write_prompt(out: &mut dyn Write, report: &Report, open_error: Option<&str>) 
     if let Some(error) = open_error {
         let _ = writeln!(out, "{error}");
     }
-    let _ = writeln!(out, "Press Enter to check again.");
+    let _ = writeln!(
+        out,
+        "Press Enter to check again, or type {SKIP} and press Enter to leave it for now."
+    );
     let _ = out.flush();
 }
 
@@ -2123,8 +2154,65 @@ mod tests {
         assert!(err.contains("one@example.com"));
         assert!(!err.contains("essential-mise-checkpoint:"));
         assert!(!out.contains("essential-mise-checkpoint:"));
-        assert!(out.contains("Press Enter to check again."));
-        assert!(out.matches("Press Enter to check again.").count() >= 2);
+        assert!(out.contains("Press Enter to check again"));
+        assert!(out.matches("Press Enter to check again").count() >= 2);
+    }
+
+    #[test]
+    fn guide_skip_exits_0_and_says_nothing_changed() {
+        let built = build(options());
+        let accounts = parse_accounts("one@example.com").expect("address");
+        let mut reads = vec![" Skip \n".to_string(), "skipped\n".to_string()];
+        let mut read_line = || Ok(reads.pop());
+        let mut open_pane = || Ok(());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ports = GuidePorts {
+            read_line: &mut read_line,
+            open_pane: &mut open_pane,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        assert_eq!(guide(&built.path, &accounts, &mut ports), 0);
+        let out = String::from_utf8(stdout).expect("stdout");
+        assert_eq!(
+            out.matches("type skip").count(),
+            2,
+            "only the exact word skips: {out}"
+        );
+        assert!(out.ends_with(&format!("{SKIPPED}\n")), "{out}");
+        assert!(stderr.is_empty());
+        assert!(reads.is_empty());
+    }
+
+    #[test]
+    fn check_without_json_prints_sentences() {
+        use clap::Parser as _;
+        let gaps = build(options());
+        let mut set = options();
+        set.accounts = vec![account(1, "one@example.com")];
+        let set = build(set);
+        for (db, expected) in [
+            (&gaps.path, "one@example.com is not an Internet Account"),
+            (&set.path, "Mail and Calendar are on for every account"),
+        ] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "emc",
+                "google-accounts",
+                "check",
+                "--db",
+                db.to_str().expect("utf8"),
+                "--accounts",
+                "one@example.com",
+            ])
+            .expect("parse");
+            let backend = std::sync::Arc::new(crate::backend::mock::MockBackend::new());
+            let mut out = Vec::new();
+            assert_eq!(crate::cli::run(backend, &cli, &mut out), 0);
+            let out = String::from_utf8(out).expect("out");
+            assert!(out.contains(expected), "{out}");
+            assert!(!out.contains('{'), "{out}");
+        }
     }
 
     #[test]

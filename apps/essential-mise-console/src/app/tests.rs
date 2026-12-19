@@ -1397,6 +1397,29 @@ fn gaps_checkpoint_stays_on_step_3_and_quit_exits_3() {
 }
 
 #[test]
+fn skipping_a_checkpoint_opens_result_and_lists_what_is_missing() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = sentinel_app(
+            r#"essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}"#,
+        );
+        settle_after_apply(&mut app);
+        assert!(render(&mut app, 100, 30).contains("skip for now"));
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "result");
+        assert!(!app.quit());
+        wait_until(&mut app, "result checked", |app| match &app.screen {
+            Screen::Result(owner) => owner.state.report().is_some(),
+            _ => false,
+        });
+        let screen = render(&mut app, 100, 30);
+        assert!(
+            screen.contains("Skipped for now: user@example.com"),
+            "{screen}"
+        );
+    });
+}
+
+#[test]
 fn schema_checkpoint_hides_open_and_a_tiny_window_still_exits_3() {
     with_checkpoint_mock("schema", || {
         let mut app = sentinel_app(
@@ -1431,6 +1454,13 @@ fn a_malformed_checkpoint_blocks_without_a_check() {
     assert_eq!(checks, 0, "a bad line does not spawn");
     let screen = render(&mut app, 100, 30);
     assert!(screen.contains("not a JSON object"), "{screen}");
+    assert!(!screen.contains("skip for now"), "{screen}");
+    app.handle_key(&char_key('s'));
+    assert_eq!(
+        app.screen_name(),
+        "checkpoint",
+        "a bad line cannot be skipped"
+    );
     assert!(!screen.contains("open the accounts pane"), "{screen}");
     app.handle_key(&char_key('q'));
     app.handle_key(&key(KeyCode::Right));
