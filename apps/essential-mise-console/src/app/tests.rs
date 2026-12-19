@@ -1442,6 +1442,28 @@ fn skipping_a_checkpoint_opens_result_and_lists_what_is_missing() {
 }
 
 #[test]
+fn quitting_before_the_first_result_check_still_reports_the_skip() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_status_delay(Duration::from_millis(200))
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        app.handle_key(&char_key('q'));
+        assert!(app.quit());
+        assert_eq!(app.exit_code(), Some(3));
+        let summary = app.exit_summary().join("\n");
+        assert!(
+            summary.contains("Skipped for now: user@example.com"),
+            "{summary}"
+        );
+    });
+}
+
+#[test]
 fn a_skip_lasts_for_one_apply() {
     with_checkpoint_mock("gaps", || {
         let differs = || fixture_report("status-one-differs.json");

@@ -235,7 +235,7 @@ impl ResultScreen {
 
     /// Exit code for "leave now": 0 clean, 3 pending, 1 failed.
     pub fn exit_code(&self) -> u8 {
-        if self.error.is_some() || self.report.is_none() {
+        if self.error.is_some() || (self.report.is_none() && self.skipped.is_empty()) {
             EXIT_FAILED
         } else if self.pending_areas().is_empty() && self.skipped.is_empty() {
             EXIT_CLEAN
@@ -509,7 +509,7 @@ impl ResultScreen {
 
     /// What to print to the normal terminal after the console closes, so the
     /// outcome and the commands survive the alternate screen. Plain text,
-    /// one line each; empty until a check has finished.
+    /// one line each. Until a check has finished, only what was skipped.
     pub fn exit_lines(&self) -> Vec<String> {
         let marks = Marks::unicode();
         let mut lines = Vec::new();
@@ -519,6 +519,7 @@ impl ResultScreen {
             return lines;
         }
         let Some(report) = &self.report else {
+            lines.extend(self.skipped_lines());
             return lines;
         };
         let verdict = paint::row_text(&self.verdict_row(&marks));
