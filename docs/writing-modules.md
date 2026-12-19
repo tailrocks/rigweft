@@ -29,9 +29,9 @@ essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.
 
 The object has exactly the keys `check` and `accounts`. `check` is the string `google-accounts`. `accounts` is one to sixteen email addresses. The console checks Google Mail and Calendar for those addresses itself. It does not run a script and it does not pass the line to a shell. A line with the same prefix that is not this object still stops the console from moving on.
 
-On that screen the person can check again, open System Settings, or skip the accounts for now. A skip is not remembered.
+On that screen the person can check again, open System Settings, or skip the accounts for now. A skip lasts for one apply.
 
-The same check runs outside an apply. `check` prints what is missing and exits 0 either way; `--json` prints the full report. `guide` opens System Settings and waits on the terminal until every account is set, or until the person types `skip`.
+The same check runs outside an apply. `check` prints what is missing and exits 0 either way; `--json` prints the full report. `guide` opens System Settings and waits on the terminal until every account is set, or until the person types `skip`, which exits 3.
 
 ```bash
 essential-mise-console google-accounts check --accounts user@example.com

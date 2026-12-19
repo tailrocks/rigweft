@@ -1396,26 +1396,90 @@ fn gaps_checkpoint_stays_on_step_3_and_quit_exits_3() {
     });
 }
 
+fn wait_result(app: &mut App) {
+    wait_until(app, "result checked", |app| match &app.screen {
+        Screen::Result(owner) => !owner.state.is_checking(),
+        _ => false,
+    });
+}
+
+const CHECKPOINT: &str =
+    r#"essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}"#;
+
 #[test]
 fn skipping_a_checkpoint_opens_result_and_lists_what_is_missing() {
     with_checkpoint_mock("gaps", || {
-        let mut app = sentinel_app(
-            r#"essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}"#,
-        );
+        let mut app = sentinel_app(CHECKPOINT);
         settle_after_apply(&mut app);
-        assert!(render(&mut app, 100, 30).contains("skip for now"));
+        for (w, h) in [(100, 30), (80, 24), (72, 20)] {
+            let screen = render(&mut app, w, h);
+            assert!(screen.contains("s skip"), "{w}x{h}\n{screen}");
+        }
         app.handle_key(&char_key('s'));
         assert_eq!(app.screen_name(), "result");
         assert!(!app.quit());
-        wait_until(&mut app, "result checked", |app| match &app.screen {
-            Screen::Result(owner) => owner.state.report().is_some(),
+        wait_result(&mut app);
+        for (w, h) in [(100, 30), (80, 24), (72, 20)] {
+            let screen = render(&mut app, w, h);
+            assert!(screen.contains("Skipped for now (1)"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("user@example.com"), "{w}x{h}\n{screen}");
+            assert!(!screen.contains("all up to date"), "{w}x{h}\n{screen}");
+        }
+        let Screen::Result(owner) = &app.screen else {
+            panic!("result");
+        };
+        assert_eq!(owner.state.exit_code(), 3);
+        let summary = app.exit_summary().join("\n");
+        assert!(
+            summary.contains("Skipped for now: user@example.com"),
+            "{summary}"
+        );
+    });
+}
+
+#[test]
+fn a_skip_lasts_for_one_apply() {
+    with_checkpoint_mock("gaps", || {
+        let differs = || fixture_report("status-one-differs.json");
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_status_sequence(vec![
+                    differs(),
+                    differs(),
+                    fixture_report("status-applied.json"),
+                ])
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        with_checkpoint_mock("ok", || {
+            app.handle_key(&key(KeyCode::Enter));
+            assert_eq!(app.screen_name(), "apply", "applies again");
+            finish_apply(&mut app);
+            wait_result(&mut app);
+        });
+        let summary = app.exit_summary().join("\n");
+        assert!(!summary.contains("Skipped"), "{summary}");
+    });
+}
+
+#[test]
+fn a_running_check_and_an_open_question_cannot_be_skipped() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = sentinel_app(CHECKPOINT);
+        settle_after_apply(&mut app);
+        app.handle_key(&key(KeyCode::Enter));
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "checkpoint", "a check is running");
+        wait_until(&mut app, "checked again", |app| match &app.screen {
+            Screen::Checkpoint(owner) => !owner.state.checking(),
             _ => false,
         });
-        let screen = render(&mut app, 100, 30);
-        assert!(
-            screen.contains("Skipped for now: user@example.com"),
-            "{screen}"
-        );
+        app.handle_key(&char_key('q'));
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "checkpoint", "the question is open");
     });
 }
 
@@ -1454,7 +1518,7 @@ fn a_malformed_checkpoint_blocks_without_a_check() {
     assert_eq!(checks, 0, "a bad line does not spawn");
     let screen = render(&mut app, 100, 30);
     assert!(screen.contains("not a JSON object"), "{screen}");
-    assert!(!screen.contains("skip for now"), "{screen}");
+    assert!(!screen.contains("s skip"), "{screen}");
     app.handle_key(&char_key('s'));
     assert_eq!(
         app.screen_name(),

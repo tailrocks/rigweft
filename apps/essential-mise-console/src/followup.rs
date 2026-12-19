@@ -20,11 +20,6 @@ pub enum FollowUp {
         /// The hook as the log names it.
         name: String,
     },
-    /// The person left a config checkpoint for later.
-    CheckpointSkipped {
-        /// One sentence from the check.
-        line: String,
-    },
 }
 
 impl FollowUp {
@@ -36,7 +31,6 @@ impl FollowUp {
             Self::HookSkipped { name } => {
                 format!("Plugin hook skipped: {name} (your existing install was left as it is)")
             }
-            Self::CheckpointSkipped { line } => format!("Skipped for now: {line}"),
         }
     }
 
@@ -44,7 +38,7 @@ impl FollowUp {
     pub fn command(&self) -> Option<String> {
         match self {
             Self::Relaunch { apps } => Some(format!("killall {}", apps.join(" "))),
-            Self::OpenShell | Self::HookSkipped { .. } | Self::CheckpointSkipped { .. } => None,
+            Self::OpenShell | Self::HookSkipped { .. } => None,
         }
     }
 }

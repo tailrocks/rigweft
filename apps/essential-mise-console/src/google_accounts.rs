@@ -318,7 +318,8 @@ pub(crate) struct GuidePorts<'a> {
 const SKIP: &str = "skip";
 
 /// Wait until the report is satisfied, or until the person types [`SKIP`].
-/// Skipping changes nothing and is not remembered. Two consecutive EOFs exit 1.
+/// Skipping changes nothing, is not remembered, and exits 3 like leaving the
+/// console's checkpoint. Two consecutive EOFs exit 1.
 pub(crate) fn guide(db: &Path, accounts: &[String], ports: &mut GuidePorts<'_>) -> u8 {
     let mut opened = false;
     let mut open_error: Option<String> = None;
@@ -353,7 +354,7 @@ pub(crate) fn guide(db: &Path, accounts: &[String], ports: &mut GuidePorts<'_>) 
                     }
                     if answer.eq_ignore_ascii_case(SKIP) {
                         let _ = writeln!(ports.stdout, "{SKIPPED}");
-                        return 0;
+                        return crate::cli::EXIT_PARTIAL;
                     }
                     write_prompt(ports.stdout, &report, open_error.as_deref());
                 }
@@ -2159,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn guide_skip_exits_0_and_says_nothing_changed() {
+    fn guide_skip_exits_3_and_says_nothing_changed() {
         let built = build(options());
         let accounts = parse_accounts("one@example.com").expect("address");
         let mut reads = vec![" Skip \n".to_string(), "skipped\n".to_string()];
@@ -2173,7 +2174,7 @@ mod tests {
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
-        assert_eq!(guide(&built.path, &accounts, &mut ports), 0);
+        assert_eq!(guide(&built.path, &accounts, &mut ports), 3);
         let out = String::from_utf8(stdout).expect("stdout");
         assert_eq!(
             out.matches("type skip").count(),

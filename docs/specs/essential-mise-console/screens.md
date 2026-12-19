@@ -91,7 +91,7 @@ this run. Both paths preserve the completed modules and settings step.
 | Code | Meaning |
 | --- | --- |
 | 0 | Nothing differs, or you left before any work (steps 1 and 2) |
-| 3 | Changes are still pending when you leave, or you leave the console from a config checkpoint that is not exactly satisfied |
+| 3 | Changes are still pending when you leave, or a config checkpoint is not exactly satisfied, whether you left it or skipped it |
 | 1 | The check failed, the apply stopped, or you cancelled (Ctrl+C) |
 
 On exit the console prints the outcome, each pending change, the follow-up
@@ -124,7 +124,7 @@ A hook can print one line and exit 0:
 essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}
 ```
 
-The object has exactly the keys `check` and `accounts`. `check` is `google-accounts`. `accounts` is one to sixteen email addresses. After a successful apply the console checks those accounts itself, off the UI thread, before Done. It does not start bun and it does not pass the line to a shell. The screen is skipped only when the report has `ok` true and `status` `"ok"`. Anything else stays on step 3 and shows the report title and lines, or the worker error. `Enter` and the primary click check again. `o` opens System Settings, and only when `status` is `gaps`. `s` skips the accounts for now: Done opens, and each missing account is listed under Optional. `s` is not offered while a check runs, or for a malformed line. A skip is not remembered; the next apply asks again. `q`, `Esc`, and `Ctrl+C` ask first, then exit 3. The lines are printed after the console closes. Confirming the dialog's `Esc`, or a click outside it, stays on the screen.
+The object has exactly the keys `check` and `accounts`. `check` is `google-accounts`. `accounts` is one to sixteen email addresses. After a successful apply the console checks those accounts itself, off the UI thread, before Done. It does not start bun and it does not pass the line to a shell. The screen is skipped only when the report has `ok` true and `status` `"ok"`. Anything else stays on step 3 and shows the report title and lines, or the worker error. `Enter` and the primary click check again. `o` opens System Settings, and only when `status` is `gaps`. `s` skips the accounts for now, also when the check could not read them. Step 4 opens as Needs attention, lists what the check still wanted under Skipped for now, and leaving it exits 3. `s` is not offered while a check runs, or for a malformed line. A skip lasts for one apply; the next one asks again. `q`, `Esc`, and `Ctrl+C` ask first, then exit 3. The lines are printed after the console closes. Confirming the dialog's `Esc`, or a click outside it, stays on the screen.
 
 `tui result` still opens Done directly. That is not a finished setup.
 

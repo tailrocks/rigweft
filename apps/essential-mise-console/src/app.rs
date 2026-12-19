@@ -97,6 +97,9 @@ pub struct App {
     skipped: Vec<String>,
     package_recovery: Option<PackageRecovery>,
     apply_follow_ups: Vec<crate::followup::FollowUp>,
+    /// What the checkpoint of the current apply still wanted when it was
+    /// skipped. Every apply starts empty, because its checkpoint asks again.
+    checkpoint_skipped: Vec<String>,
     check: Option<CheckHandle>,
     reapplying: bool,
     authentication_pending: bool,
@@ -139,6 +142,7 @@ impl App {
             skipped: Vec::new(),
             package_recovery: None,
             apply_follow_ups: Vec::new(),
+            checkpoint_skipped: Vec::new(),
             check: None,
             reapplying: false,
             authentication_pending: false,
@@ -384,10 +388,7 @@ impl App {
                 let Screen::Checkpoint(owner) = &self.screen else {
                     return out;
                 };
-                for line in owner.state.exit_lines() {
-                    self.apply_follow_ups
-                        .push(crate::followup::FollowUp::CheckpointSkipped { line });
-                }
+                self.checkpoint_skipped = owner.state.skip_lines();
                 self.enter_result();
                 Outcome::Changed
             }
@@ -496,6 +497,7 @@ impl App {
     }
 
     fn prepare_apply(&mut self, request: ApplyRequest) {
+        self.checkpoint_skipped.clear();
         let mut state = ApplyScreen::new(self.backend.clone(), request);
         self.authentication_pending = self.backend.requires_authentication();
         if self.authentication_pending {
@@ -662,6 +664,7 @@ impl App {
             screen.mark_reapplied();
         }
         screen.set_log_follow_ups(self.apply_follow_ups.clone());
+        screen.set_skipped(self.checkpoint_skipped.clone());
         self.set_screen(Screen::Result(Box::new(ResultOwner::new(screen))));
         self.start_check(self.skipped.clone());
     }

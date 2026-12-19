@@ -126,8 +126,8 @@ impl CheckpointScreen {
         matches!(&self.phase, PhaseState::Report(report) if report.gaps())
     }
 
-    /// A finished check that is not satisfied can be left for later. A
-    /// malformed line cannot: that is a config mistake, not a missing account.
+    /// A finished check can be left for later, also when it could not read the
+    /// accounts. A malformed line cannot: that is a config mistake.
     pub(crate) fn can_skip(&self) -> bool {
         self.accounts.is_some()
             && self.worker.is_none()
@@ -155,15 +155,21 @@ impl CheckpointScreen {
     /// Lines for the normal terminal. Empty `lines` on an unsatisfied report
     /// use the fixed sentence.
     pub(crate) fn exit_lines(&self) -> Vec<String> {
-        let mut lines = match &self.phase {
-            PhaseState::Report(report) => shown_lines(report),
-            PhaseState::Failed(text) => vec![text.clone()],
-            PhaseState::Checking => Vec::new(),
-        };
+        let mut lines = self.skip_lines();
         if let Some(text) = &self.open_error {
             lines.push(text.clone());
         }
         lines
+    }
+
+    /// What the check still wants, for the Result screen. A pane that did not
+    /// open is not part of that.
+    pub(crate) fn skip_lines(&self) -> Vec<String> {
+        match &self.phase {
+            PhaseState::Report(report) => shown_lines(report),
+            PhaseState::Failed(text) => vec![text.clone()],
+            PhaseState::Checking => Vec::new(),
+        }
     }
 
     fn apply_report(&mut self, result: Result<Report, String>) -> bool {
@@ -211,11 +217,11 @@ impl CheckpointOwner {
             return vec![("Enter", "choose".into()), ("Esc", "stay".into())];
         }
         let mut hints = vec![("Enter", "check again".into())];
+        if self.state.can_skip() {
+            hints.push(("s", "skip".into()));
+        }
         if self.state.can_open() {
             hints.push(("o", "open the accounts pane".into()));
-        }
-        if self.state.can_skip() {
-            hints.push(("s", "skip for now".into()));
         }
         hints.push(("Esc", "leave (asks first)".into()));
         hints.push(("q", "quit (asks first)".into()));
