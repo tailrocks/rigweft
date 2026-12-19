@@ -1335,6 +1335,10 @@ fn with_checkpoint_mock(value: &str, body: impl FnOnce()) {
 
 fn settle_after_apply(app: &mut App) {
     start_apply(app);
+    settle_after_apply_again(app);
+}
+
+fn settle_after_apply_again(app: &mut App) {
     finish_apply(app);
     wait_until(app, "checkpoint settled", |app| match &app.screen {
         Screen::Checkpoint(owner) => !owner.state.checking(),
@@ -1462,6 +1466,58 @@ fn a_skip_lasts_for_one_apply() {
         });
         let summary = app.exit_summary().join("\n");
         assert!(!summary.contains("Skipped"), "{summary}");
+    });
+}
+
+fn packages_differ() -> crate::status::StatusReport {
+    crate::status::StatusReport::parse(
+        r#"{"packages":{"brew":{"available":true,"packages":[
+          {"package":"jq","desired_state":"present","state":"missing"}]}}}"#,
+        crate::backend::mock::MOCK_CHECKED_AT,
+    )
+    .expect("parses")
+}
+
+#[test]
+fn applying_only_packages_again_asks_the_skipped_checkpoint_again() {
+    with_checkpoint_mock("gaps", || {
+        let mock = MockBackend::new()
+            .with_origin("brew", "jq", &["alpha"])
+            .with_status_sequence(vec![packages_differ(), packages_differ()])
+            .with_log_lines(&[CHECKPOINT]);
+        let probe = mock.clone();
+        let mut app = mock_app_with(mock);
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        app.handle_key(&key(KeyCode::Enter));
+        settle_after_apply_again(&mut app);
+        assert!(!probe.requests().last().expect("applied").run_base);
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn retrying_failed_packages_still_asks_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_failure(crate::backend::ApplyPhase::Packages)
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        start_apply(&mut app);
+        finish_apply(&mut app);
+        assert_eq!(app.screen_name(), "apply", "packages failed");
+        let Screen::Apply(owner) = &app.screen else {
+            panic!("apply");
+        };
+        let mut request = owner.state.retry_request();
+        assert!(!request.run_base);
+        request.keep.clear();
+        app.prepare_apply(request);
+        settle_after_apply_again(&mut app);
+        assert_eq!(app.screen_name(), "checkpoint");
     });
 }
 

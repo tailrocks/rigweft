@@ -2,7 +2,8 @@
 //!
 //! The screen stays on step 3 until `check --json` is exactly satisfied
 //! (`ok` is true and `status` is `"ok"`), or until the person skips it for
-//! now. Quit, Esc, and Ctrl+C ask first and then leave with exit 3. The check runs on a worker thread.
+//! now. Quit, Esc, and Ctrl+C ask first and then leave with exit 3. The check
+//! runs on a worker thread.
 
 use std::path::PathBuf;
 

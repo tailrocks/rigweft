@@ -97,6 +97,9 @@ pub struct App {
     skipped: Vec<String>,
     package_recovery: Option<PackageRecovery>,
     apply_follow_ups: Vec<crate::followup::FollowUp>,
+    /// The checkpoint the last base phase asked for. An apply that runs only
+    /// packages prints no line, so this stays until a base phase runs again.
+    checkpoint: crate::checkpoint::Record,
     /// What the checkpoint of the current apply still wanted when it was
     /// skipped. Every apply starts empty, because its checkpoint asks again.
     checkpoint_skipped: Vec<String>,
@@ -142,6 +145,7 @@ impl App {
             skipped: Vec::new(),
             package_recovery: None,
             apply_follow_ups: Vec::new(),
+            checkpoint: crate::checkpoint::Record::default(),
             checkpoint_skipped: Vec::new(),
             check: None,
             reapplying: false,
@@ -429,13 +433,16 @@ impl App {
             let (update, outcome) = owner.poll_worker();
             let mut record = None;
             if let Some(outcome) = outcome {
+                if owner.state.request().run_base {
+                    self.checkpoint = owner.state.take_checkpoint();
+                }
                 for item in owner.state.take_follow_ups() {
                     if !self.apply_follow_ups.contains(&item) {
                         self.apply_follow_ups.push(item);
                     }
                 }
                 if outcome == crate::backend::ApplyOutcome::Success {
-                    record = Some(owner.state.take_checkpoint());
+                    record = Some(self.checkpoint.clone());
                 }
             }
             (update, record)
@@ -650,6 +657,7 @@ impl App {
     fn back_to_modules(&mut self) {
         self.package_recovery = None;
         self.apply_follow_ups.clear();
+        self.checkpoint = crate::checkpoint::Record::default();
         self.reapplying = false;
         self.check = None;
         self.set_screen(Screen::Modules(Box::new(ModulesOwner::new(

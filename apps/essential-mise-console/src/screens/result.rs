@@ -501,6 +501,12 @@ impl ResultScreen {
         }
     }
 
+    fn skipped_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.skipped
+            .iter()
+            .map(|line| format!("Skipped for now: {line}"))
+    }
+
     /// What to print to the normal terminal after the console closes, so the
     /// outcome and the commands survive the alternate screen. Plain text,
     /// one line each; empty until a check has finished.
@@ -509,6 +515,7 @@ impl ResultScreen {
         let mut lines = Vec::new();
         if let Some(reason) = &self.error {
             lines.push(format!("Could not check this Mac: {reason}"));
+            lines.extend(self.skipped_lines());
             return lines;
         }
         let Some(report) = &self.report else {
@@ -528,9 +535,7 @@ impl ResultScreen {
         if let Some(items) = &self.still_different {
             lines.push(format!("Still different after applying: {items}"));
         }
-        for line in &self.skipped {
-            lines.push(format!("Skipped for now: {line}"));
-        }
+        lines.extend(self.skipped_lines());
         for item in self.follow_ups() {
             lines.push(item.text());
             if let Some(command) = item.command() {
@@ -647,7 +652,7 @@ impl ResultScreen {
         }
         if !self.skipped.is_empty() {
             lines.push(heading(&format!(
-                "Skipped for now ({})",
+                "Skipped for now ({}), the next setup asks again",
                 self.skipped.len()
             )));
             for text in &self.skipped {

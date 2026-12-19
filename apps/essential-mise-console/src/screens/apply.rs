@@ -489,8 +489,7 @@ impl ApplyScreen {
         self.rerun.as_deref().map(|r| clipboard.copy(r))
     }
 
-    /// Hand the checkpoint to the next screen. A new apply builds a fresh
-    /// [`ApplyScreen`], so this does not survive `prepare_apply`.
+    /// Hand over the checkpoint this apply's base phase printed.
     pub(crate) fn take_checkpoint(&mut self) -> CheckpointRecord {
         std::mem::take(&mut self.checkpoint)
     }
