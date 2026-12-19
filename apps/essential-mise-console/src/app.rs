@@ -97,6 +97,13 @@ pub struct App {
     skipped: Vec<String>,
     package_recovery: Option<PackageRecovery>,
     apply_follow_ups: Vec<crate::followup::FollowUp>,
+    /// The checkpoint the selected modules asked for. An apply of only packages
+    /// or only some parts may not run the hook that prints the line, so this
+    /// stays until a full base phase runs or a new line is printed.
+    checkpoint: crate::checkpoint::Record,
+    /// What the checkpoint of the current apply still wanted when it was
+    /// skipped. Every apply starts empty, because its checkpoint asks again.
+    checkpoint_skipped: Vec<String>,
     check: Option<CheckHandle>,
     reapplying: bool,
     authentication_pending: bool,
@@ -139,6 +146,8 @@ impl App {
             skipped: Vec::new(),
             package_recovery: None,
             apply_follow_ups: Vec::new(),
+            checkpoint: crate::checkpoint::Record::default(),
+            checkpoint_skipped: Vec::new(),
             check: None,
             reapplying: false,
             authentication_pending: false,
@@ -374,10 +383,18 @@ impl App {
 
     fn checkpoint_response(&mut self, response: Response<CheckpointAction>) -> Outcome {
         let (out, actions) = response.into_parts();
-        actions.into_iter().fold(out, |_out, action| match action {
+        actions.into_iter().fold(out, |out, action| match action {
             CheckpointAction::Quit => {
                 self.exit_code = Some(crate::cli::EXIT_PARTIAL);
                 self.shell.quit = true;
+                Outcome::Changed
+            }
+            CheckpointAction::Skip => {
+                let Screen::Checkpoint(owner) = &self.screen else {
+                    return out;
+                };
+                self.checkpoint_skipped = owner.state.skip_lines();
+                self.enter_result();
                 Outcome::Changed
             }
         })
@@ -410,36 +427,41 @@ impl App {
     /// Success moves on by itself. A recorded checkpoint is checked before
     /// Result. A failure or a stop stays on the Applying screen.
     fn poll_apply(&mut self) -> Outcome {
-        let (update, record) = {
+        let (update, succeeded) = {
             let Screen::Apply(owner) = &mut self.screen else {
                 return Outcome::Ignored;
             };
             let (update, outcome) = owner.poll_worker();
-            let mut record = None;
+            let mut succeeded = false;
             if let Some(outcome) = outcome {
+                let request = owner.state.request();
+                let full_base = request.run_base && request.only_parts.is_empty();
+                let printed = owner.state.take_checkpoint();
+                if full_base || printed != crate::checkpoint::Record::None {
+                    self.checkpoint = printed;
+                }
                 for item in owner.state.take_follow_ups() {
                     if !self.apply_follow_ups.contains(&item) {
                         self.apply_follow_ups.push(item);
                     }
                 }
-                if outcome == crate::backend::ApplyOutcome::Success {
-                    record = Some(owner.state.take_checkpoint());
-                }
+                succeeded = outcome == crate::backend::ApplyOutcome::Success;
             }
-            (update, record)
+            (update, succeeded)
         };
-        if let Some(record) = record {
-            if matches!(
-                crate::checkpoint::plan(&record),
-                crate::checkpoint::Plan::Clear
-            ) {
-                self.enter_result();
-            } else {
-                self.enter_checkpoint(record);
-            }
+        if succeeded {
+            self.leave_apply();
             return Outcome::Changed;
         }
         update
+    }
+
+    /// The only way from applying to Result: past the checkpoint, if any.
+    fn leave_apply(&mut self) {
+        match crate::checkpoint::plan(&self.checkpoint) {
+            crate::checkpoint::Plan::Clear => self.enter_result(),
+            _ => self.enter_checkpoint(self.checkpoint.clone()),
+        }
     }
 
     fn enter_checkpoint(&mut self, record: crate::checkpoint::Record) {
@@ -485,6 +507,7 @@ impl App {
     }
 
     fn prepare_apply(&mut self, request: ApplyRequest) {
+        self.checkpoint_skipped.clear();
         let mut state = ApplyScreen::new(self.backend.clone(), request);
         self.authentication_pending = self.backend.requires_authentication();
         if self.authentication_pending {
@@ -595,7 +618,7 @@ impl App {
         self.check = None;
         if let Some(recovery) = self.package_recovery.take() {
             if keep.is_empty() {
-                self.enter_result();
+                self.leave_apply();
                 return;
             }
             self.prepare_apply(ApplyRequest {
@@ -637,6 +660,7 @@ impl App {
     fn back_to_modules(&mut self) {
         self.package_recovery = None;
         self.apply_follow_ups.clear();
+        self.checkpoint = crate::checkpoint::Record::default();
         self.reapplying = false;
         self.check = None;
         self.set_screen(Screen::Modules(Box::new(ModulesOwner::new(
@@ -651,6 +675,7 @@ impl App {
             screen.mark_reapplied();
         }
         screen.set_log_follow_ups(self.apply_follow_ups.clone());
+        screen.set_skipped(self.checkpoint_skipped.clone());
         self.set_screen(Screen::Result(Box::new(ResultOwner::new(screen))));
         self.start_check(self.skipped.clone());
     }

@@ -70,6 +70,7 @@ pub struct ResultScreen {
     still_different: Option<String>,
     reapply_commands: Vec<String>,
     log_follow_ups: Vec<FollowUp>,
+    skipped: Vec<String>,
 }
 
 impl ResultScreen {
@@ -89,12 +90,18 @@ impl ResultScreen {
             still_different: None,
             reapply_commands: Vec::new(),
             log_follow_ups: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
     /// Record follow-ups found in the apply log.
     pub fn set_log_follow_ups(&mut self, items: Vec<FollowUp>) {
         self.log_follow_ups = items;
+    }
+
+    /// Record what the config checkpoint still wanted when it was skipped.
+    pub fn set_skipped(&mut self, lines: Vec<String>) {
+        self.skipped = lines;
     }
 
     /// Every follow-up: from the report, then from the apply log.
@@ -228,9 +235,9 @@ impl ResultScreen {
 
     /// Exit code for "leave now": 0 clean, 3 pending, 1 failed.
     pub fn exit_code(&self) -> u8 {
-        if self.error.is_some() || self.report.is_none() {
+        if self.error.is_some() || (self.report.is_none() && self.skipped.is_empty()) {
             EXIT_FAILED
-        } else if self.pending_areas().is_empty() {
+        } else if self.pending_areas().is_empty() && self.skipped.is_empty() {
             EXIT_CLEAN
         } else {
             EXIT_PENDING
@@ -451,7 +458,15 @@ impl ResultScreen {
         let pending = report.needs_changes().len();
         let good = report.up_to_date().len();
         let unknown = report.unknown().len();
-        if pending == 0 {
+        if pending == 0 && !self.skipped.is_empty() {
+            vec![
+                bold(format!("{} ", marks.warn), Tone::Warning),
+                bold(
+                    "Your Mac is set up, except for what you skipped.",
+                    Tone::Warning,
+                ),
+            ]
+        } else if pending == 0 {
             let mut text = format!(
                 "Your Mac is set up.  {} {} checked, all up to date.",
                 report.areas.len() - unknown,
@@ -486,17 +501,25 @@ impl ResultScreen {
         }
     }
 
+    fn skipped_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.skipped
+            .iter()
+            .map(|line| format!("Skipped for now: {line}"))
+    }
+
     /// What to print to the normal terminal after the console closes, so the
     /// outcome and the commands survive the alternate screen. Plain text,
-    /// one line each; empty until a check has finished.
+    /// one line each. Until a check has finished, only what was skipped.
     pub fn exit_lines(&self) -> Vec<String> {
         let marks = Marks::unicode();
         let mut lines = Vec::new();
         if let Some(reason) = &self.error {
             lines.push(format!("Could not check this Mac: {reason}"));
+            lines.extend(self.skipped_lines());
             return lines;
         }
         let Some(report) = &self.report else {
+            lines.extend(self.skipped_lines());
             return lines;
         };
         let verdict = paint::row_text(&self.verdict_row(&marks));
@@ -513,6 +536,7 @@ impl ResultScreen {
         if let Some(items) = &self.still_different {
             lines.push(format!("Still different after applying: {items}"));
         }
+        lines.extend(self.skipped_lines());
         for item in self.follow_ups() {
             lines.push(item.text());
             if let Some(command) = item.command() {
@@ -542,7 +566,7 @@ impl ResultScreen {
         match (&self.error, &self.report) {
             (Some(_), _) => "Needs attention",
             (None, None) => "Checking",
-            (None, Some(_)) if self.pending_areas().is_empty() => "Done",
+            (None, Some(_)) if self.exit_code() == EXIT_CLEAN => "Done",
             _ => "Needs attention",
         }
     }
@@ -625,6 +649,25 @@ impl ResultScreen {
                 attention.len()
             )));
             lines.extend(attention);
+            lines.push(Vec::new());
+        }
+        if !self.skipped.is_empty() {
+            lines.push(heading(&format!(
+                "Skipped for now ({}), the next setup asks again",
+                self.skipped.len()
+            )));
+            for text in &self.skipped {
+                for (i, part) in paint::wrap(text, width.saturating_sub(8).max(10))
+                    .into_iter()
+                    .enumerate()
+                {
+                    lines.push(if i == 0 {
+                        bullet(marks, &part)
+                    } else {
+                        vec![seg(format!("     {part}"), Tone::Normal)]
+                    });
+                }
+            }
             lines.push(Vec::new());
         }
         let optional = self.optional_rows(marks, width);

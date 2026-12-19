@@ -1335,6 +1335,10 @@ fn with_checkpoint_mock(value: &str, body: impl FnOnce()) {
 
 fn settle_after_apply(app: &mut App) {
     start_apply(app);
+    settle_after_apply_again(app);
+}
+
+fn settle_after_apply_again(app: &mut App) {
     finish_apply(app);
     wait_until(app, "checkpoint settled", |app| match &app.screen {
         Screen::Checkpoint(owner) => !owner.state.checking(),
@@ -1396,6 +1400,209 @@ fn gaps_checkpoint_stays_on_step_3_and_quit_exits_3() {
     });
 }
 
+fn wait_result(app: &mut App) {
+    wait_until(app, "result checked", |app| match &app.screen {
+        Screen::Result(owner) => !owner.state.is_checking(),
+        _ => false,
+    });
+}
+
+const CHECKPOINT: &str =
+    r#"essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}"#;
+
+#[test]
+fn skipping_a_checkpoint_opens_result_and_lists_what_is_missing() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = sentinel_app(CHECKPOINT);
+        settle_after_apply(&mut app);
+        for (w, h) in [(100, 30), (80, 24), (72, 20)] {
+            let screen = render(&mut app, w, h);
+            assert!(screen.contains("s skip"), "{w}x{h}\n{screen}");
+        }
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "result");
+        assert!(!app.quit());
+        wait_result(&mut app);
+        for (w, h) in [(100, 30), (80, 24), (72, 20)] {
+            let screen = render(&mut app, w, h);
+            assert!(screen.contains("Skipped for now (1)"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("user@example.com"), "{w}x{h}\n{screen}");
+            assert!(!screen.contains("all up to date"), "{w}x{h}\n{screen}");
+        }
+        let Screen::Result(owner) = &app.screen else {
+            panic!("result");
+        };
+        assert_eq!(owner.state.exit_code(), 3);
+        let summary = app.exit_summary().join("\n");
+        assert!(
+            summary.contains("Skipped for now: user@example.com"),
+            "{summary}"
+        );
+    });
+}
+
+#[test]
+fn quitting_before_the_first_result_check_still_reports_the_skip() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_status_delay(Duration::from_millis(200))
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        app.handle_key(&char_key('q'));
+        assert!(app.quit());
+        assert_eq!(app.exit_code(), Some(3));
+        let summary = app.exit_summary().join("\n");
+        assert!(
+            summary.contains("Skipped for now: user@example.com"),
+            "{summary}"
+        );
+    });
+}
+
+#[test]
+fn a_skip_lasts_for_one_apply() {
+    with_checkpoint_mock("gaps", || {
+        let differs = || fixture_report("status-one-differs.json");
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_status_sequence(vec![
+                    differs(),
+                    differs(),
+                    fixture_report("status-applied.json"),
+                ])
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        with_checkpoint_mock("ok", || {
+            app.handle_key(&key(KeyCode::Enter));
+            assert_eq!(app.screen_name(), "apply", "applies again");
+            finish_apply(&mut app);
+            wait_result(&mut app);
+        });
+        let summary = app.exit_summary().join("\n");
+        assert!(!summary.contains("Skipped"), "{summary}");
+    });
+}
+
+fn packages_differ() -> crate::status::StatusReport {
+    crate::status::StatusReport::parse(
+        r#"{"packages":{"brew":{"available":true,"packages":[
+          {"package":"jq","desired_state":"present","state":"missing"}]}}}"#,
+        crate::backend::mock::MOCK_CHECKED_AT,
+    )
+    .expect("parses")
+}
+
+#[test]
+fn applying_only_packages_again_asks_the_skipped_checkpoint_again() {
+    with_checkpoint_mock("gaps", || {
+        let mock = MockBackend::new()
+            .with_origin("brew", "jq", &["alpha"])
+            .with_status_sequence(vec![packages_differ(), packages_differ()])
+            .with_log_lines(&[CHECKPOINT]);
+        let probe = mock.clone();
+        let mut app = mock_app_with(mock);
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        app.handle_key(&key(KeyCode::Enter));
+        settle_after_apply_again(&mut app);
+        assert!(!probe.requests().last().expect("applied").run_base);
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn retrying_failed_packages_still_asks_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_failure(crate::backend::ApplyPhase::Packages)
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        start_apply(&mut app);
+        finish_apply(&mut app);
+        assert_eq!(app.screen_name(), "apply", "packages failed");
+        let Screen::Apply(owner) = &app.screen else {
+            panic!("apply");
+        };
+        let mut request = owner.state.retry_request();
+        assert!(!request.run_base);
+        request.keep.clear();
+        app.prepare_apply(request);
+        settle_after_apply_again(&mut app);
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn dropping_every_failed_package_still_asks_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_failure(crate::backend::ApplyPhase::Packages)
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        start_apply(&mut app);
+        finish_apply(&mut app);
+        app.handle_key(&key(KeyCode::Esc));
+        assert_eq!(app.screen_name(), "packages", "reviewing what failed");
+        wait_review(&mut app);
+        app.handle_key(&char_key('n'));
+        app.handle_key(&key(KeyCode::Enter));
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn a_partial_base_phase_without_the_hook_keeps_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mock = MockBackend::new()
+            .with_origin("brew", "jq", &["alpha"])
+            .with_log_lines(&[CHECKPOINT]);
+        let probe = mock.clone();
+        let mut app = mock_app_with(mock);
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        app.backend = std::sync::Arc::new(MockBackend::new());
+        app.prepare_apply(crate::backend::ApplyRequest {
+            only_parts: vec!["dotfiles".into()],
+            keep: Vec::new(),
+            ..probe.requests()[0].clone()
+        });
+        settle_after_apply_again(&mut app);
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn a_running_check_and_an_open_question_cannot_be_skipped() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = sentinel_app(CHECKPOINT);
+        settle_after_apply(&mut app);
+        app.handle_key(&key(KeyCode::Enter));
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "checkpoint", "a check is running");
+        wait_until(&mut app, "checked again", |app| match &app.screen {
+            Screen::Checkpoint(owner) => !owner.state.checking(),
+            _ => false,
+        });
+        app.handle_key(&char_key('q'));
+        app.handle_key(&char_key('s'));
+        assert_eq!(app.screen_name(), "checkpoint", "the question is open");
+    });
+}
+
 #[test]
 fn schema_checkpoint_hides_open_and_a_tiny_window_still_exits_3() {
     with_checkpoint_mock("schema", || {
@@ -1431,6 +1638,13 @@ fn a_malformed_checkpoint_blocks_without_a_check() {
     assert_eq!(checks, 0, "a bad line does not spawn");
     let screen = render(&mut app, 100, 30);
     assert!(screen.contains("not a JSON object"), "{screen}");
+    assert!(!screen.contains("s skip"), "{screen}");
+    app.handle_key(&char_key('s'));
+    assert_eq!(
+        app.screen_name(),
+        "checkpoint",
+        "a bad line cannot be skipped"
+    );
     assert!(!screen.contains("open the accounts pane"), "{screen}");
     app.handle_key(&char_key('q'));
     app.handle_key(&key(KeyCode::Right));

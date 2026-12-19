@@ -1,8 +1,9 @@
 //! Checkpoint after a successful apply.
 //!
 //! The screen stays on step 3 until `check --json` is exactly satisfied
-//! (`ok` is true and `status` is `"ok"`). Quit, Esc, and Ctrl+C ask first
-//! and then leave with exit 3. The check runs on a worker thread.
+//! (`ok` is true and `status` is `"ok"`), or until the person skips it for
+//! now. Quit, Esc, and Ctrl+C ask first and then leave with exit 3. The check
+//! runs on a worker thread.
 
 use std::path::PathBuf;
 
@@ -26,11 +27,13 @@ use crate::checkpoint::{self, CheckpointHandle, JobKind, JobOutput, Record, Repo
 
 const CONFIRM: WidgetId = WidgetId::of("emc.checkpoint.confirm");
 
-/// Leave the console. The app uses exit code 3.
+/// What the person chose on this screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckpointAction {
-    /// The confirm dialog was accepted.
+    /// The confirm dialog was accepted. The app leaves with exit code 3.
     Quit,
+    /// Leave the accounts for later and open Result, which lists them.
+    Skip,
 }
 
 enum PhaseState {
@@ -124,6 +127,14 @@ impl CheckpointScreen {
         matches!(&self.phase, PhaseState::Report(report) if report.gaps())
     }
 
+    /// A finished check can be left for later, also when it could not read the
+    /// accounts. A malformed line cannot: that is a config mistake.
+    pub(crate) fn can_skip(&self) -> bool {
+        self.accounts.is_some()
+            && self.worker.is_none()
+            && !matches!(self.phase, PhaseState::Checking)
+    }
+
     /// Apply a finished worker result. `true` means the report is exactly
     /// satisfied and the app should open Result.
     pub(crate) fn finish_job(&mut self, output: JobOutput) -> bool {
@@ -145,15 +156,21 @@ impl CheckpointScreen {
     /// Lines for the normal terminal. Empty `lines` on an unsatisfied report
     /// use the fixed sentence.
     pub(crate) fn exit_lines(&self) -> Vec<String> {
-        let mut lines = match &self.phase {
-            PhaseState::Report(report) => shown_lines(report),
-            PhaseState::Failed(text) => vec![text.clone()],
-            PhaseState::Checking => Vec::new(),
-        };
+        let mut lines = self.skip_lines();
         if let Some(text) = &self.open_error {
             lines.push(text.clone());
         }
         lines
+    }
+
+    /// What the check still wants, for the Result screen. A pane that did not
+    /// open is not part of that.
+    pub(crate) fn skip_lines(&self) -> Vec<String> {
+        match &self.phase {
+            PhaseState::Report(report) => shown_lines(report),
+            PhaseState::Failed(text) => vec![text.clone()],
+            PhaseState::Checking => Vec::new(),
+        }
     }
 
     fn apply_report(&mut self, result: Result<Report, String>) -> bool {
@@ -201,6 +218,9 @@ impl CheckpointOwner {
             return vec![("Enter", "choose".into()), ("Esc", "stay".into())];
         }
         let mut hints = vec![("Enter", "check again".into())];
+        if self.state.can_skip() {
+            hints.push(("s", "skip".into()));
+        }
         if self.state.can_open() {
             hints.push(("o", "open the accounts pane".into()));
         }
@@ -228,6 +248,9 @@ impl CheckpointOwner {
         if key.is_char('o') {
             self.state.open();
             return Response::changed();
+        }
+        if key.is_char('s') && self.state.can_skip() {
+            return Response::emit(CheckpointAction::Skip);
         }
         if key.is_char('q') || key.is(KeyCode::Esc) || key.ctrl_char('c') {
             return self.arm_confirm(focus).into();

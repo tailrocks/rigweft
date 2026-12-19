@@ -12,7 +12,7 @@ Four steps, named by verbs. The header reads `Step n of 4 · <name>`.
 | --- | --- | --- |
 | 1 | Choose modules | All modules start selected. Deselect any to leave out of this run. |
 | 2 | Review and confirm | See what will change, choose Install or Skip this time per package, then apply. |
-| 3 | Applying | Prompts for administrator access in the terminal, then runs the apply. Try again prompts if access has expired. A config checkpoint holds this step until its check is exactly satisfied. It is not a fifth step. |
+| 3 | Applying | Prompts for administrator access in the terminal, then runs the apply. Try again prompts if access has expired. A config checkpoint holds this step until its check is exactly satisfied or you skip it for now. It is not a fifth step. |
 | 4 | Done, or Needs attention | Says whether the Mac matches, and what to do next. |
 
 There are no `S1` to `S4` codes in the interface.
@@ -91,7 +91,7 @@ this run. Both paths preserve the completed modules and settings step.
 | Code | Meaning |
 | --- | --- |
 | 0 | Nothing differs, or you left before any work (steps 1 and 2) |
-| 3 | Changes are still pending when you leave, or you leave a config checkpoint that is not exactly satisfied |
+| 3 | Changes are still pending when you leave, or a config checkpoint is not exactly satisfied, whether you left it or skipped it |
 | 1 | The check failed, the apply stopped, or you cancelled (Ctrl+C) |
 
 On exit the console prints the outcome, each pending change, the follow-up
@@ -124,11 +124,11 @@ A hook can print one line and exit 0:
 essential-mise-checkpoint: {"check":"google-accounts","accounts":["user@example.com"]}
 ```
 
-The object has exactly the keys `check` and `accounts`. `check` is `google-accounts`. `accounts` is one to sixteen email addresses. After a successful apply the console checks those accounts itself, off the UI thread, before Done. It does not start bun and it does not pass the line to a shell. The screen is skipped only when the report has `ok` true and `status` `"ok"`. Anything else stays on step 3 and shows the report title and lines, or the worker error. `Enter` and the primary click check again. `o` opens System Settings, and only when `status` is `gaps`. `q`, `Esc`, and `Ctrl+C` ask first, then exit 3. The lines are printed after the console closes. Confirming the dialog's `Esc`, or a click outside it, stays on the screen.
+The object has exactly the keys `check` and `accounts`. `check` is `google-accounts`. `accounts` is one to sixteen email addresses. After a successful apply the console checks those accounts itself, off the UI thread, before Done. It does not start bun and it does not pass the line to a shell. The screen is skipped only when the report has `ok` true and `status` `"ok"`. Anything else stays on step 3 and shows the report title and lines, or the worker error. `Enter` and the primary click check again. `o` opens System Settings, and only when `status` is `gaps`. `s` skips the accounts for now, also when the check could not read them. Step 4 opens as Needs attention, lists what the check still wanted under Skipped for now, and leaving it exits 3. `R` checks the areas again, not the accounts. `s` is not offered while a check runs, or for a malformed line. A skip lasts for one apply; the next one asks again, also when it applies only packages or only some areas. `q`, `Esc`, and `Ctrl+C` ask first, then exit 3. The lines are printed after the console closes. Confirming the dialog's `Esc`, or a click outside it, stays on the screen.
 
 `tui result` still opens Done directly. That is not a finished setup.
 
-`EMC_MOCK_CHECKPOINT=ok` skips to Done. `gaps` stays and offers `o`, with a line about `user@example.com`. `schema` stays and hides `o`. When `EMC_MOCK=1` and `EMC_MOCK_CHECKPOINT` is unset, the check is an error and does not open the database. Headless `apply` with no checkpoint line still exits 0. A checkpoint that is not exactly satisfied exits 3 after mise has already exited 0. A malformed checkpoint line exits 3 and does not open the database. `--dry-run` does not parse the line and does not check.
+`EMC_MOCK_CHECKPOINT=ok` skips to Done. `gaps` stays and offers `o` and `s`, with a line about `user@example.com`. `schema` stays and hides `o`. When `EMC_MOCK=1` and `EMC_MOCK_CHECKPOINT` is unset, the check is an error and does not open the database. Headless `apply` with no checkpoint line still exits 0. A checkpoint that is not exactly satisfied exits 3 after mise has already exited 0. A malformed checkpoint line exits 3 and does not open the database. `--dry-run` does not parse the line and does not check.
 
 ## Follow-ups (out of scope for this change)
 
