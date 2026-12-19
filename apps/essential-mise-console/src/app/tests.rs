@@ -1522,6 +1522,48 @@ fn retrying_failed_packages_still_asks_the_checkpoint() {
 }
 
 #[test]
+fn dropping_every_failed_package_still_asks_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mut app = mock_app_with(
+            MockBackend::new()
+                .with_origin("brew", "jq", &["alpha"])
+                .with_failure(crate::backend::ApplyPhase::Packages)
+                .with_log_lines(&[CHECKPOINT]),
+        );
+        start_apply(&mut app);
+        finish_apply(&mut app);
+        app.handle_key(&key(KeyCode::Esc));
+        assert_eq!(app.screen_name(), "packages", "reviewing what failed");
+        wait_review(&mut app);
+        app.handle_key(&char_key('n'));
+        app.handle_key(&key(KeyCode::Enter));
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
+fn a_partial_base_phase_without_the_hook_keeps_the_checkpoint() {
+    with_checkpoint_mock("gaps", || {
+        let mock = MockBackend::new()
+            .with_origin("brew", "jq", &["alpha"])
+            .with_log_lines(&[CHECKPOINT]);
+        let probe = mock.clone();
+        let mut app = mock_app_with(mock);
+        settle_after_apply(&mut app);
+        app.handle_key(&char_key('s'));
+        wait_result(&mut app);
+        app.backend = std::sync::Arc::new(MockBackend::new());
+        app.prepare_apply(crate::backend::ApplyRequest {
+            only_parts: vec!["dotfiles".into()],
+            keep: Vec::new(),
+            ..probe.requests()[0].clone()
+        });
+        settle_after_apply_again(&mut app);
+        assert_eq!(app.screen_name(), "checkpoint");
+    });
+}
+
+#[test]
 fn a_running_check_and_an_open_question_cannot_be_skipped() {
     with_checkpoint_mock("gaps", || {
         let mut app = sentinel_app(CHECKPOINT);

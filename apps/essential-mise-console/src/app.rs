@@ -97,8 +97,9 @@ pub struct App {
     skipped: Vec<String>,
     package_recovery: Option<PackageRecovery>,
     apply_follow_ups: Vec<crate::followup::FollowUp>,
-    /// The checkpoint the last base phase asked for. An apply that runs only
-    /// packages prints no line, so this stays until a base phase runs again.
+    /// The checkpoint the selected modules asked for. An apply of only packages
+    /// or only some parts may not run the hook that prints the line, so this
+    /// stays until a full base phase runs or a new line is printed.
     checkpoint: crate::checkpoint::Record,
     /// What the checkpoint of the current apply still wanted when it was
     /// skipped. Every apply starts empty, because its checkpoint asks again.
@@ -426,39 +427,41 @@ impl App {
     /// Success moves on by itself. A recorded checkpoint is checked before
     /// Result. A failure or a stop stays on the Applying screen.
     fn poll_apply(&mut self) -> Outcome {
-        let (update, record) = {
+        let (update, succeeded) = {
             let Screen::Apply(owner) = &mut self.screen else {
                 return Outcome::Ignored;
             };
             let (update, outcome) = owner.poll_worker();
-            let mut record = None;
+            let mut succeeded = false;
             if let Some(outcome) = outcome {
-                if owner.state.request().run_base {
-                    self.checkpoint = owner.state.take_checkpoint();
+                let request = owner.state.request();
+                let full_base = request.run_base && request.only_parts.is_empty();
+                let printed = owner.state.take_checkpoint();
+                if full_base || printed != crate::checkpoint::Record::None {
+                    self.checkpoint = printed;
                 }
                 for item in owner.state.take_follow_ups() {
                     if !self.apply_follow_ups.contains(&item) {
                         self.apply_follow_ups.push(item);
                     }
                 }
-                if outcome == crate::backend::ApplyOutcome::Success {
-                    record = Some(self.checkpoint.clone());
-                }
+                succeeded = outcome == crate::backend::ApplyOutcome::Success;
             }
-            (update, record)
+            (update, succeeded)
         };
-        if let Some(record) = record {
-            if matches!(
-                crate::checkpoint::plan(&record),
-                crate::checkpoint::Plan::Clear
-            ) {
-                self.enter_result();
-            } else {
-                self.enter_checkpoint(record);
-            }
+        if succeeded {
+            self.leave_apply();
             return Outcome::Changed;
         }
         update
+    }
+
+    /// The only way from applying to Result: past the checkpoint, if any.
+    fn leave_apply(&mut self) {
+        match crate::checkpoint::plan(&self.checkpoint) {
+            crate::checkpoint::Plan::Clear => self.enter_result(),
+            _ => self.enter_checkpoint(self.checkpoint.clone()),
+        }
     }
 
     fn enter_checkpoint(&mut self, record: crate::checkpoint::Record) {
@@ -615,7 +618,7 @@ impl App {
         self.check = None;
         if let Some(recovery) = self.package_recovery.take() {
             if keep.is_empty() {
-                self.enter_result();
+                self.leave_apply();
                 return;
             }
             self.prepare_apply(ApplyRequest {
