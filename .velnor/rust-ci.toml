@@ -1,0 +1,14 @@
+runner = "ubuntu-26.04"
+hosted = true
+shape = "one-job"
+
+[public_sources]
+git = ["https://github.com/tailrocks/termrock", "https://github.com/tailrocks/tuiscotti"]
+
+[[lint]]
+kind = "jactionlint"
+config = ".github/jactionlint.yaml"
+
+[[lint]]
+kind = "generated-check"
+gate_on_plan = true

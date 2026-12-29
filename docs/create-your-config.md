@@ -26,7 +26,20 @@ Lint needs the console binary. Either use a binary the launcher already cached, 
 # After a first bootstrap run on this Mac:
 emc="$(ls "${XDG_CACHE_HOME:-$HOME/.cache}"/essential-mise/essential-mise-console-v* | grep -v '\.tar\.gz$' | tail -n 1)"
 
-# Or download and verify it with Cosign (Apple silicon):
+# Or download a release from v0.6.0 onward and verify its GitHub build provenance (Apple silicon):
+dir="$(mktemp -d)"
+archive=essential-mise-console-aarch64-apple-darwin.tar.gz
+version=v0.6.0  # set to the release you want to use
+gh release download "$version" --repo tailrocks/rigweft \
+  --pattern "$archive" --pattern SHA256SUMS --dir "$dir"
+gh attestation verify "$dir/$archive" --repo tailrocks/rigweft
+(cd "$dir" && shasum -a 256 -c SHA256SUMS)
+tar -xzf "$dir/$archive" -C "$dir"
+emc="$dir/essential-mise-console"
+```
+
+```
+# Historical v0.5.1 release only: download and verify the Cosign signature (Apple silicon):
 dir="$(mktemp -d)"
 archive=essential-mise-console-aarch64-apple-darwin.tar.gz
 gh release download v0.5.1 --repo tailrocks/rigweft \
@@ -39,7 +52,7 @@ cosign verify-blob --bundle "$dir/$archive.bundle" \
 emc="$dir/essential-mise-console"
 ```
 
-The v0.5.1 signature identifies the release workflow at the former repository address, where that release was produced.
+The v0.5.1 signature identifies the release workflow at the former repository address, where that release was produced. Releases from v0.6.0 onward are attested by the current `release.yml` workflow and verified with `gh attestation verify`.
 
 Then:
 

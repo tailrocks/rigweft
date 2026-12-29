@@ -25,7 +25,7 @@ The console never reimplements install logic: packages, dotfiles, repositories, 
 
 ## Trust model
 
-- The launcher is the only piece you fetch by branch (`main`). It pins one console version and its SHA-256, and refuses a checksum mismatch. Each console release is built in CI, signed, and attested; see [Releasing](releasing.md).
+- The launcher is the only piece you fetch by branch (`main`). It pins one console version and its SHA-256, and refuses a checksum mismatch. Each console release is built in CI and attested with GitHub build provenance; see [Releasing](releasing.md).
 - The config repository is code: its hooks run on your Mac. Adopt only repositories you control. An existing checkout is accepted only when it is a non-bare worktree whose `origin` matches the expected repository; otherwise setup refuses and changes nothing.
 - Setup does not pull an existing checkout. Updating is an explicit, reviewable `git` operation.
 - The engine stores no credentials. Repository access for private repositories uses `gh` or SSH keys that you provide.
