@@ -790,6 +790,8 @@ fn execute_setup_plan(
     // Stage 5: adopt the config repository, or validate the checkout.
     {
         let _ = writeln!(out, "stage 5/{STAGE_COUNT}: {}", stage_title(stages, 5));
+        let abs_dir = absolute_config_path(dir).map_err(|m| (5, m))?;
+        reject_symlink_components(&abs_dir).map_err(|m| (5, m))?;
         if adopting {
             let source = cfg
                 .source
@@ -800,17 +802,6 @@ fn execute_setup_plan(
                     5,
                     format!(
                         "Config path {} contains a colon; choose a path without colons.",
-                        dir.display()
-                    ),
-                ));
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(dir)
-                && meta.file_type().is_symlink()
-            {
-                return Err((
-                    5,
-                    format!(
-                        "Config path {} is a symlink; choose a real directory.",
                         dir.display()
                     ),
                 ));
@@ -826,18 +817,81 @@ fn execute_setup_plan(
                     ),
                 ));
             }
-            if let Some(parent) = dir.parent()
-                && !parent.as_os_str().is_empty()
-            {
+            let parent = abs_dir.parent().ok_or_else(|| {
+                (
+                    5,
+                    format!("Config path {} has no parent directory.", dir.display()),
+                )
+            })?;
+            if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| (5, format!("cannot create {}: {e}", parent.display())))?;
             }
+            reject_symlink_components(&abs_dir).map_err(|m| (5, m))?;
+            let parent_canon = std::fs::canonicalize(parent)
+                .map_err(|e| (5, format!("cannot resolve {}: {e}", parent.display())))?;
+            let file_name = abs_dir.file_name().ok_or_else(|| {
+                (
+                    5,
+                    format!("Config path {} has no file name.", dir.display()),
+                )
+            })?;
+            let target = parent_canon.join(file_name);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} is a symlink; choose a real directory.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} is not a directory; choose a real directory.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    let mut entries = std::fs::read_dir(&target)
+                        .map_err(|e| (5, format!("cannot inspect {}: {e}", dir.display())))?;
+                    if entries.next().is_some() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} became non-empty during setup; move it aside and rerun.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err((5, format!("cannot inspect {}: {e}", dir.display())));
+                }
+            }
+            let staging = tempfile::Builder::new()
+                .prefix(".emc-config-")
+                .tempdir_in(&parent_canon)
+                .map_err(|e| {
+                    (
+                        5,
+                        format!(
+                            "cannot create a temporary clone directory in {}: {e}",
+                            parent_canon.display()
+                        ),
+                    )
+                })?;
             let mut command = std::process::Command::new("/usr/bin/git");
             command
                 .args(git_clone_args(
                     source.base_url(),
                     source.ref_name.as_deref(),
-                    dir,
+                    staging.path(),
                 ))
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env(
@@ -856,6 +910,32 @@ fn execute_setup_plan(
                     format!("adoption failed: {} ({})", output.status, detail.trim()),
                 ));
             }
+            validate_config_checkout(staging.path()).map_err(|m| (5, m))?;
+            if let Some(expected) = source.ref_name.as_deref() {
+                let branch = checkout_branch(staging.path()).map_err(|m| (5, m))?;
+                if branch != expected {
+                    return Err((
+                        5,
+                        format!(
+                            "Config checkout is on branch {branch}; --config asks for {expected}. \
+                             Switch branches with Git first.",
+                        ),
+                    ));
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| (5, format!("cannot set config directory permissions: {e}")))?;
+            }
+            std::fs::rename(staging.path(), &target).map_err(|e| {
+                (
+                    5,
+                    format!("cannot move the cloned config into {}: {e}", dir.display()),
+                )
+            })?;
+            let _ = staging.keep();
         }
         validate_config_checkout(dir).map_err(|m| (5, m))?;
         if !adopting {
@@ -885,24 +965,13 @@ fn execute_setup_plan(
             .as_ref()
             .and_then(|source| source.ref_name.as_deref())
         {
-            let branch = capture(
-                "/usr/bin/git",
-                &[
-                    "-C",
-                    &dir.display().to_string(),
-                    "rev-parse",
-                    "--abbrev-ref",
-                    "HEAD",
-                ],
-            )
-            .map_err(|e| (5, format!("Cannot read the config checkout branch: {e}")))?;
-            if branch.trim() != expected {
+            let branch = checkout_branch(dir).map_err(|m| (5, m))?;
+            if branch != expected {
                 return Err((
                     5,
                     format!(
-                        "Config checkout is on branch {}; --config asks for {expected}. \
+                        "Config checkout is on branch {branch}; --config asks for {expected}. \
                          Switch branches with Git first.",
-                        branch.trim()
                     ),
                 ));
             }
@@ -1065,6 +1134,54 @@ fn ensure_zshenv_path_line() -> Result<(), String> {
     Ok(())
 }
 
+fn absolute_config_path(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if dir.is_absolute() {
+        Ok(dir.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .map_err(|e| format!("Cannot resolve the current directory: {e}"))
+    }
+}
+
+/// Refuse any existing path component that is a symlink, including the config
+/// directory itself.
+fn reject_symlink_components(path: &std::path::Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Config path {} contains a symlink component ({}); choose a real directory.",
+                    path.display(),
+                    ancestor.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+fn checkout_branch(dir: &std::path::Path) -> Result<String, String> {
+    capture(
+        "/usr/bin/git",
+        &[
+            "-C",
+            &dir.display().to_string(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+    )
+    .map(|branch| branch.trim().to_string())
+    .map_err(|e| format!("Cannot read the config checkout branch: {e}"))
+}
+
 /// Validate the adopted config checkout (`bootstrap.sh:111-123`).
 fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
     if !dir.is_dir() {
@@ -1072,6 +1189,9 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
             "Configuration directory was not created: {}",
             dir.display()
         ));
+    }
+    for name in ["miserc.local.toml", "miserc.toml"] {
+        crate::backend::validate_miserc_file(dir, name)?;
     }
     let git = |args: &[&str]| capture("/usr/bin/git", args);
     let inside = git(&[
@@ -1101,7 +1221,11 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
         "--show-toplevel",
     ])
     .map_err(|_| "Cannot determine the configuration worktree root.".to_string())?;
-    if std::path::Path::new(top.trim()) != dir {
+    let top_canon = std::fs::canonicalize(top.trim())
+        .map_err(|e| format!("Cannot resolve the worktree root {}: {e}", top.trim()))?;
+    let dir_canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("Cannot resolve the config path {}: {e}", dir.display()))?;
+    if top_canon != dir_canon {
         return Err(format!(
             "Config path must be the actual worktree root, not {}",
             top.trim()
@@ -1125,12 +1249,20 @@ fn capture_git_origin(dir: &std::path::Path) -> Result<String, String> {
     .map(|s| s.trim().to_string())
 }
 
-/// Run a read-only git probe without ever prompting for credentials, with a
-/// deadline so an unreachable SSH host cannot hang setup.
+/// Run a read-only git probe from an empty temporary directory without ever
+/// prompting for credentials, with a deadline so an unreachable SSH host
+/// cannot hang setup.
 fn run_git_probe(args: &[&str]) -> bool {
+    let Ok(work) = tempfile::Builder::new().prefix("emc-git-probe-").tempdir() else {
+        return false;
+    };
     let mut command = std::process::Command::new("/usr/bin/git");
     command
         .args(args)
+        .current_dir(work.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
@@ -1394,6 +1526,30 @@ mod tests {
         );
         c.base_modules = Some(Vec::new());
         assert!(setup_plan(&c)[5].commands.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_components_and_miserc_symlinks_are_rejected() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp");
+        let root = base.join(format!("emc-setup-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let err = reject_symlink_components(&link.join("child")).expect_err("symlink path");
+        assert!(err.contains("symlink"), "{err}");
+        let config_dir = real.join("cfg");
+        std::fs::create_dir_all(&config_dir).expect("mkdir cfg");
+        let outside = real.join("outside.toml");
+        std::fs::write(&outside, "x").expect("write");
+        std::os::unix::fs::symlink(&outside, config_dir.join("miserc.local.toml"))
+            .expect("symlink miserc");
+        let err = validate_config_checkout(&config_dir).expect_err("symlink miserc");
+        assert!(err.contains("miserc.local.toml"), "{err}");
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

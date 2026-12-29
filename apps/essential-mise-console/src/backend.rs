@@ -26,6 +26,39 @@ use termrock::runtime::ExternalSender;
 
 use crate::status::StatusReport;
 
+/// Refuse a `miserc.local.toml` or `miserc.toml` that is a symlink, a
+/// non-regular file, or resolves outside `config_dir`. mise follows such a
+/// symlink when it reads or writes the file, so the console must fail closed
+/// before invoking it.
+pub(crate) fn validate_miserc_file(config_dir: &Path, name: &str) -> Result<(), String> {
+    let path = config_dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{name} is a symlink; only a regular file inside the config directory is allowed"
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("{name} is not a regular file"));
+            }
+            let root = std::fs::canonicalize(config_dir)
+                .map_err(|e| format!("cannot resolve {}: {e}", config_dir.display()))?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("{name} has no parent directory"))?;
+            let parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?;
+            if parent != root {
+                return Err(format!("{name} resolves outside the config directory"));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {name}: {e}")),
+    }
+}
+
 /// A single planned resource change, from `mise bootstrap plan --json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanEntry {
@@ -394,6 +427,13 @@ impl MiseBackend {
     pub fn with_mise_bin(mut self, bin: impl Into<PathBuf>) -> Self {
         self.mise_bin = bin.into();
         self
+    }
+
+    fn validate_miserc_files(&self) -> Result<(), BackendError> {
+        for name in ["miserc.local.toml", "miserc.toml"] {
+            validate_miserc_file(&self.config_dir, name).map_err(BackendError::Parse)?;
+        }
+        Ok(())
     }
 
     /// Base `mise -C <dir> -E <envs> bootstrap` command per L6.
@@ -774,6 +814,7 @@ impl Backend for MiseBackend {
     }
 
     fn plan_report(&self, envs: &[String], jobs: Option<u64>) -> Result<PlanReport, BackendError> {
+        self.validate_miserc_files()?;
         let mut cmd = self.base_command(envs);
         cmd.arg("plan").arg("--json");
         if let Some(j) = jobs {
@@ -799,6 +840,7 @@ impl Backend for MiseBackend {
     }
 
     fn status(&self, envs: &[String]) -> Result<StatusReport, BackendError> {
+        self.validate_miserc_files()?;
         let mut cmd = self.base_command(envs);
         cmd.arg("status").arg("--json");
         let out = run_with_timeout(&mut cmd, QUERY_TIMEOUT)?;
@@ -844,6 +886,7 @@ impl Backend for MiseBackend {
     }
 
     fn resolved_packages(&self, envs: &[String]) -> Result<Vec<ResolvedPackage>, BackendError> {
+        self.validate_miserc_files()?;
         let mut cmd = self.base_command(envs);
         cmd.args(["packages", "status", "--json"]);
         let out = run_with_timeout(&mut cmd, QUERY_TIMEOUT)?;
@@ -858,6 +901,7 @@ impl Backend for MiseBackend {
     }
 
     fn save_envs(&self, envs: &[String]) -> Result<String, BackendError> {
+        self.validate_miserc_files()?;
         let mut cmd = self.base_command(envs);
         cmd.args(["--save-env", "--yes", "--skip", ALL_BOOTSTRAP_PARTS]);
         let out = run_with_timeout(&mut cmd, SAVE_TIMEOUT)?;
@@ -876,6 +920,7 @@ impl Backend for MiseBackend {
         req: &ApplyRequest,
         tx: ExternalSender,
     ) -> Result<ApplyHandle, BackendError> {
+        self.validate_miserc_files()?;
         static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let log_path = std::env::temp_dir().join(format!(
             "emc-apply-{}-{}.log",

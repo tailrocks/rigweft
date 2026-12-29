@@ -348,13 +348,21 @@ pub fn module_names(config_dir: &Path) -> BTreeSet<String> {
         if let Some(name) = file
             .strip_prefix("config.")
             .and_then(|rest| rest.strip_suffix(".toml"))
-            && !name.is_empty()
+            && safe_module_name(name)
             && entry.path().is_file()
         {
             names.insert(name.to_string());
         }
     }
     names
+}
+
+/// Module names are used as mise environment names and saved into
+/// `miserc.local.toml`; accept only a conservative identifier shape.
+fn safe_module_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// File name of module `name`.
@@ -779,6 +787,22 @@ mod tests {
         let manifest = Manifest::load(&dir).expect("valid");
         assert!(manifest.modules.is_empty() && manifest.base_modules.is_empty());
         assert_eq!(module_names(&dir), BTreeSet::new());
+    }
+
+    #[test]
+    fn unsafe_module_file_names_are_not_modules() {
+        let dir = repo_with("unsafe", &[]);
+        for file in [
+            "config.$(id).toml",
+            "config.-leading.toml",
+            "config.a b.toml",
+        ] {
+            std::fs::write(dir.join(file), "#: description = \"bad\"\n").expect("write");
+        }
+        assert_eq!(module_names(&dir), BTreeSet::new());
+        let manifest = Manifest::load(&dir).expect("valid");
+        assert!(manifest.modules.is_empty());
+        assert!(manifest.base_modules.is_empty());
     }
 
     #[test]

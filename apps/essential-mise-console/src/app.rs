@@ -130,6 +130,7 @@ struct Miserc {
 fn read_miserc(config_dir: &Path) -> Result<Vec<Miserc>, BackendError> {
     let mut docs = Vec::new();
     for name in ["miserc.local.toml", "miserc.toml"] {
+        crate::backend::validate_miserc_file(config_dir, name).map_err(BackendError::Parse)?;
         let path = config_dir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;

@@ -232,13 +232,14 @@ case and a trailing `.git`.
 | 2 | Homebrew (latest) | Skipped when `/opt/homebrew/bin/brew` exists; otherwise runs the official installer. Then `brew update`. |
 | 3 | mise (latest stable) | Installs missing mise from `https://mise.run` and updates the standalone binary to the latest stable release. If Homebrew has the `mise` formula, setup refreshes the shims and uninstalls the formula. Homebrew dependency errors stop setup. |
 | 4 | Repository access | Probes the repository with `git ls-remote`; see below. |
-| 5 | Adopt your configuration repository | With `?ref=<branch>`, first runs `git ls-remote --exit-code --heads <url> refs/heads/<branch>` so a missing branch or tag fails before cloning. When the config directory is missing or empty, runs `git clone [--branch <ref>] -- <url> <config_dir>`, so nothing from the repository runs before validation; then validates the checkout, origin, requested branch, headers, and `min_console`. Otherwise validates the existing checkout. |
+| 5 | Adopt your configuration repository | Refuses symlinked path components and committed `miserc.local.toml`/`miserc.toml` symlinks. With `?ref=<branch>`, first runs `git ls-remote --exit-code --heads <url> refs/heads/<branch>` so a missing branch or tag fails before cloning. When the config directory is missing or empty, clones into a private staging directory beside it, validates the checkout and requested branch, sets directory permissions, then atomically renames it into place, so nothing from the repository runs before validation; then validates the checkout, origin, requested branch, headers, and `min_console`. Otherwise validates the existing checkout. |
 | 6 | Base modules | Reads the headers, enforces `min_console`, then runs `mise -E <base modules> bootstrap --upgrade` with `MISE_CONFIG_DIR=<config_dir>` and `MISE_CEILING_PATHS=<config_dir>`. |
 
 After stage 6 the module-selection TUI opens.
 
 Stage 4 runs `GIT_TERMINAL_PROMPT=0 git ls-remote <url>` (without any `?ref=`
-query) with SSH batch mode and a 30 second deadline. If that fails for a GitHub
+query) from an empty temporary directory, with SSH batch mode and a 30 second
+deadline. If that fails for a GitHub
 HTTPS URL, the engine runs pinned `gh` in an empty directory with project config
 disabled:
 

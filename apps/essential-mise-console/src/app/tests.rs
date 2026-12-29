@@ -1851,6 +1851,23 @@ fn saved_selection_skips_a_local_file_without_env_and_expands_env_sets() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn miserc_symlink_refuses_startup() {
+    let dir = unique_test_dir("miserc-symlink");
+    write_manifest(&dir, &[("alpha", "First module")]);
+    let outside = dir.join("outside.toml");
+    std::fs::write(&outside, "env = [\"alpha\"]\n").expect("write outside");
+    std::os::unix::fs::symlink(&outside, dir.join("miserc.local.toml")).expect("symlink");
+    let backend: Arc<dyn Backend> = Arc::new(MockBackend::new());
+    let err = match App::new_with_envs(backend, &dir, &[]) {
+        Ok(_) => panic!("a symlinked miserc file must refuse startup"),
+        Err(error) => error.to_string(),
+    };
+    assert!(err.contains("miserc.local.toml"), "{err}");
+    assert!(err.contains("symlink"), "{err}");
+}
+
 #[test]
 fn package_review_query_failure_shows_a_visible_note() {
     let mock = MockBackend::new()

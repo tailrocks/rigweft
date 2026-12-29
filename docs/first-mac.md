@@ -28,7 +28,7 @@ The module-selection TUI then opens. It starts from the module selection saved i
 none of those it selects every module. Select modules with Space, press `s` to
 save the selection for future runs, and press Enter to review what will change. The review lists only what is not installed or set yet; Space chooses Install or Skip this time per package, and Enter on "Apply now" starts the apply. The last step says whether the Mac matches your config, and what to do next if it does not.
 
-The default config directory is `~/.config/mise`; `XDG_CONFIG_HOME` changes its parent and `MISE_CONFIG_DIR` selects an explicit path. Colon-containing paths, a symlinked config directory, bare repositories, repository subdirectories, and a conflicting `origin` fail closed. A nonempty non-Git target is preserved and stops setup; move it aside first. Rerunning the launcher skips adoption, does not pull, and reopens the TUI.
+The default config directory is `~/.config/mise`; `XDG_CONFIG_HOME` changes its parent and `MISE_CONFIG_DIR` selects an explicit path. Colon-containing paths, symlinked path components (including a symlinked config directory or committed `miserc*.toml` files), bare repositories, repository subdirectories, and a conflicting `origin` fail closed. A nonempty non-Git target is preserved and stops setup; move it aside first. Rerunning the launcher skips adoption, does not pull, and reopens the TUI.
 
 ## 2. Select modules persistently
 

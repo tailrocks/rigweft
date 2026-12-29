@@ -681,6 +681,40 @@ esac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn miserc_symlinks_are_rejected_before_mise_runs() {
+    let root = test_dir("miserc-symlink");
+    let config_dir = root.join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("create config dir");
+    let outside = root.join("outside.toml");
+    std::fs::write(&outside, "# outside\n").expect("write outside");
+    std::os::unix::fs::symlink(&outside, config_dir.join("miserc.local.toml")).expect("symlink");
+    let backend = MiseBackend::new(config_dir).with_mise_bin("/nonexistent/emc-test-mise");
+    for message in [
+        backend
+            .save_envs(&["terminal".to_string()])
+            .expect_err("save must refuse a symlink")
+            .to_string(),
+        backend
+            .status(&["terminal".to_string()])
+            .expect_err("status must refuse a symlink")
+            .to_string(),
+        backend
+            .plan_report(&["terminal".to_string()], None)
+            .expect_err("plan must refuse a symlink")
+            .to_string(),
+        backend
+            .resolved_packages(&["terminal".to_string()])
+            .expect_err("packages must refuse a symlink")
+            .to_string(),
+    ] {
+        assert!(message.contains("miserc.local.toml"), "{message}");
+        assert!(message.contains("symlink"), "{message}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn missing_secrets_stop_apply_before_sudo_and_list_inputs() {
     let dir = test_dir("secret-preflight");
