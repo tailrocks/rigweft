@@ -1,11 +1,11 @@
 //! Screen chrome wiring shared by S1–S4 (Termrock rule).
 //!
 //! Every screen maps ONLY to inventoried `termrock` components at the pinned
-//! rev: [`PageHeader`](termrock::widgets::page_header::PageHeader),
-//! [`StatusBar`](termrock::widgets::statusbar::StatusBar) with
-//! [`StatusItem`](termrock::widgets::statusbar::StatusItem), and the
-//! [`HintLayer`](termrock::widgets::hintbar::HintLayer) built from
-//! [`hint`](termrock::widgets::keyhint::hint) rows. Screens must not build
+//! rev: `PageHeader`,
+//! `StatusBar` with
+//! `StatusItem`, and the
+//! `HintLayer` built from
+//! `hint` rows. Screens must not build
 //! these widgets any other way.
 
 use termrock::theme::Tone;

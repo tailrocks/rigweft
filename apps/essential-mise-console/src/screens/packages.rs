@@ -170,7 +170,7 @@ pub struct PackagesState {
 
 impl PackagesState {
     /// A review of `rows` for `modules` selected modules; the check is
-    /// running until [`apply_check`](Self::apply_check) is called.
+    /// running until `apply_check` is called.
     pub fn new(rows: Vec<PackageRow>, modules: usize) -> Self {
         let len = rows.len();
         Self {

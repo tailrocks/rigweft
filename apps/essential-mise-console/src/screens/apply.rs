@@ -5,12 +5,12 @@
 //! action button, and typed modal stack. Active phases use indeterminate
 //! progress. Success stays visible until the user chooses Result. Failure copy
 //! uses the shell clipboard (`y` inside, `c` outside). Confirmed cancellation
-//! calls [`ApplyHandle::cancel`](crate::backend::ApplyHandle::cancel), waits
+//! calls `ApplyHandle::cancel`, waits
 //! for the worker, then leaves the cancelled output available for review.
-//! The queue is sender-side bounded ([`APPLY_LOG_CAP`](crate::screens::apply::APPLY_LOG_CAP)); overflow drops the
+//! The queue is sender-side bounded (`APPLY_LOG_CAP`); overflow drops the
 //! oldest lines and records a gap marker for the log pane.
 //! Hook `PENDING` log lines never change the outcome; the Result screen reads
-//! them from the log as typed follow-ups ([`crate::followup`]).
+//! them from the log as typed follow-ups (`crate::followup`).
 
 use std::collections::VecDeque;
 
