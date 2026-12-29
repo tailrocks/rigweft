@@ -1689,6 +1689,9 @@ mod tests {
         std::fs::create_dir_all(&home).expect("mkdir home");
         let run = |args: &[&str]| {
             let out = sanitized_git_command()
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
                 .expect("git runs");
@@ -1722,6 +1725,7 @@ mod tests {
         .expect("write gitconfig");
         let out = sanitized_git_command()
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["clone", "-q", "https://example.invalid/repo"])
             .arg(&clone)
