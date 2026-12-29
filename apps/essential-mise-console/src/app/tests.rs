@@ -501,8 +501,32 @@ fn step2_skipping_a_package_with_a_kept_removal_is_blocked_and_explained() {
     assert_eq!(app.screen_name(), "apply");
     let request = &probe.requests()[0];
     assert!(request.full_bootstrap);
-    assert!(!request.packages_all);
+    assert!(request.packages_all);
     assert_eq!(request.keep, vec!["brew:jq", "brew:old"]);
+}
+
+#[test]
+fn step3_retry_after_full_bootstrap_removal_failure_runs_bare_packages() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"])
+        .with_failure(crate::backend::ApplyPhase::Packages);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    start_apply(&mut app);
+    finish_apply(&mut app);
+    assert_eq!(app.screen_name(), "apply", "packages failed");
+    assert!(probe.requests()[0].full_bootstrap);
+    assert!(probe.requests()[0].packages_all);
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].run_base);
+    assert!(!requests[1].full_bootstrap);
+    assert!(requests[1].packages_all);
+    assert_eq!(requests[1].keep, vec!["brew:jq", "brew:old"]);
+    finish_apply(&mut app);
 }
 
 #[test]

@@ -786,9 +786,9 @@ impl App {
             update: false,
             upgrade: true,
             full_bootstrap,
-            // A full bootstrap already covers every package and removal;
-            // the split bare-apply flag is only for filtered/recovery runs.
-            packages_all: packages_all && !full_bootstrap,
+            // Keep removal intent for a retry after a full-bootstrap package
+            // failure; phase 2/3 ignore it while full_bootstrap is true.
+            packages_all,
             prompt_secrets: false,
             dry_run: false,
         };

@@ -1038,6 +1038,8 @@ fn confirm_prompt(
     } else {
         let phase1 = if !only_parts.is_empty() {
             format!("parts {}", only_parts.join(","))
+        } else if !skip_parts.is_empty() {
+            format!("base parts skipping {}", skip_parts.join(","))
         } else {
             "base parts".to_string()
         };
@@ -1113,6 +1115,16 @@ mod tests {
         let manager = confirm_prompt(&envs, &[], false, Some("brew"), false, &[], &[]);
         assert!(manager.contains("manager brew"), "{manager}");
         assert!(!manager.contains("upgrading"), "{manager}");
+        let split_skip = confirm_prompt(
+            &envs,
+            &["brew:jq".to_string()],
+            false,
+            None,
+            false,
+            &["files".to_string()],
+            &[],
+        );
+        assert!(split_skip.contains("skipping files"), "{split_skip}");
     }
 
     #[test]
