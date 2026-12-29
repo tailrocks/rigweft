@@ -1,0 +1,7 @@
+after = ["CI"]
+
+[[binaries]]
+package = "essential-mise-console"
+platforms = ["macos-arm64"]
+macos_runner = true
+attest = true

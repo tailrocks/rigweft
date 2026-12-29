@@ -1,0 +1,127 @@
+{
+  "roots": {
+    "Cargo.toml": {
+      "target_dir": "target",
+      "members": [
+        {
+          "name": "essential-mise-console",
+          "version": "0.6.0",
+          "manifest": "apps/essential-mise-console/Cargo.toml",
+          "dependencies": [
+            {
+              "name": "clap",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "derive"
+              ]
+            },
+            {
+              "name": "ratatui",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "crossterm_0_29"
+              ]
+            },
+            {
+              "name": "rusqlite",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "bundled"
+              ]
+            },
+            {
+              "name": "serde",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "derive"
+              ]
+            },
+            {
+              "name": "serde_json",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "tempfile",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "termrock",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "toml",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "tuiscotti-tui-test",
+              "kind": "dev",
+              "manifest": null,
+              "rename": "tui-test"
+            },
+            {
+              "name": "tuiscotti",
+              "kind": "dev",
+              "manifest": null,
+              "rename": "tuiscotti-latest"
+            }
+          ],
+          "targets": [
+            {
+              "name": "essential_mise_console",
+              "kinds": [
+                "lib"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "apps/essential-mise-console/src/lib.rs",
+              "requires_features": false
+            },
+            {
+              "name": "essential-mise-console",
+              "kinds": [
+                "bin"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "apps/essential-mise-console/src/main.rs",
+              "requires_features": false
+            },
+            {
+              "name": "cli_dry_run",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "apps/essential-mise-console/tests/cli_dry_run.rs",
+              "requires_features": false
+            },
+            {
+              "name": "functional",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "apps/essential-mise-console/tests/functional/main.rs",
+              "requires_features": false
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "manifests": {
+    "Cargo.toml": "17e8fad196b852512724abf41b700f25dccae4318bc7a04cd8f4ee28b435c2d9",
+    "apps/essential-mise-console/Cargo.toml": "e3fda735ea6b40ee0a848095f27de785d8398da37fbf2582b3e701384aaa5b2c"
+  },
+  "layout": "36151dc561a070f5e5f367d4a50a0baf316e34dacf68edeb2e8ace0b21c75ae9"
+}
