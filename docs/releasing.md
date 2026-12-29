@@ -95,7 +95,7 @@ Consoles older than that stop at setup stage 5 and tell the user to rerun the la
 
 The Cargo workspace is at the repository root (`Cargo.toml`, `Cargo.lock`); the console crate is the workspace member in `apps/essential-mise-console/`. The test configuration lives in `.config/nextest.toml` at the workspace root.
 
-release-plz reads the package manifest at the previous release tag. Releases up to `v0.5.1` predate the root workspace, so the one-time `v0.5.2` tag marks a synthetic bootstrap commit based on `v0.5.1` that adds the root workspace with version `0.5.2`. It is not a published release; it gives release-plz a previous manifest at the root so the first release after the migration (`v0.6.0`) can be prepared. After `v0.6.0` is tagged, all later releases use normal tags on `main`.
+release-plz reads the package manifest at the previous release tag. Releases up to `v0.5.1` predate the root workspace, so the one-time `v0.5.2` tag marks a synthetic bootstrap commit based on the `v0.5.1` tree that adds the root workspace so release-plz can read a previous manifest at the root. It is not a published release and is not an ancestor of `main`; it gives release-plz the baseline needed to prepare the first release after the migration (`v0.6.0`). After `v0.6.0` is tagged, all later releases use normal tags on `main`.
 
 ## Generated workflows
 
