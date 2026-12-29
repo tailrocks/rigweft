@@ -45,8 +45,11 @@ fn step1_choose_modules_matches_baseline() {
 #[test]
 fn step1_bulk_selection_can_clear_all_and_review_one_module() {
     let app = app("s1-bulk", &[]);
-    app.wait_text("3 of 3 selected");
+    // The fixture's miserc.local.toml selects `terminal`.
+    app.wait_text("1 of 3 selected");
     app.resize(80, 24);
+    app.click_text("Select all");
+    app.wait_text("3 of 3 selected");
     app.click_text("Unselect all");
     app.wait_text("0 of 3 selected");
     app.wait_text("Ctrl+A  Select all");
@@ -99,15 +102,15 @@ fn step2_space_skips_a_package_this_time() {
     let app = app("s2-skip", &[]);
     app.wait_text("terminal");
     app.key("enter");
-    app.wait_text("ripgrep");
+    app.wait_text("starship");
     app.key("down");
     app.key("space");
     let screen = app.stable_screen();
-    let point = super::support::find(&screen, "ripgrep");
+    let point = super::support::find(&screen, "starship");
     let row = super::support::row_text(&screen, point.y.into());
     assert!(
         row.contains("skipped this time"),
-        "Down then Space must skip ripgrep, not the first row: {row}"
+        "Down then Space must skip starship, not the first row: {row}"
     );
     app.key("q");
     app.finish_wait();
@@ -153,8 +156,10 @@ fn step4_needs_attention_names_the_change_and_quit_exits_three() {
     // The summary and the command survive in the normal terminal.
     let after = super::support::text(&app.screen());
     assert!(after.contains("Needs changes: macOS settings"), "{after}");
-    assert!(after.contains("$ mise -C"), "{after}");
-    assert!(after.contains("bootstrap --only macos-defaults"), "{after}");
+    let compact: String = after.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("$MISE_CONFIG_DIR="), "{after}");
+    assert!(compact.contains("mise-C"), "{after}");
+    assert!(compact.contains("bootstrap--onlymacos-defaults"), "{after}");
 }
 
 #[test]

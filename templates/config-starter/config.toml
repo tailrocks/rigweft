@@ -1,10 +1,15 @@
 #: schema = 1
 #: name = "my-workstation"
 
-min_version = "2026.11.7"
+min_version = "2026.12.21"
 
 [bootstrap.brew]
 homebrew_metadata = true
+# Take over identical apps already installed, instead of replacing them.
+adopt = true
+
+[bootstrap.macos]
+command_line_tools = true
 
 [settings]
 self_update.auto = true

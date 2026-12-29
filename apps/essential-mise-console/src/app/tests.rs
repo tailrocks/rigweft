@@ -28,16 +28,32 @@ fn mock_app() -> App {
     )
 }
 
-fn mock_app_with(backend: MockBackend) -> App {
-    let dir = std::env::temp_dir().join(format!("emc-test-app-{}", std::process::id()));
+static APP_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_test_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "emc-test-{prefix}-{}-{}",
+        std::process::id(),
+        APP_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn mock_app_with(backend: MockBackend) -> App {
+    let dir = unique_test_dir("app");
     write_manifest(
         &dir,
         &[("alpha", "First module"), ("beta", "Second module")],
     );
-    std::fs::write(dir.join("miserc.local.toml"), "env = [\"alpha\"]\n").expect("write local");
+    std::fs::write(
+        dir.join("miserc.local.toml"),
+        "env = [\"alpha\", \"beta\"]\n",
+    )
+    .expect("write local");
     let backend: Arc<dyn Backend> = Arc::new(backend);
-    let mut app = App::new(backend, &dir).expect("app builds");
+    let mut app = App::new_with_envs(backend, &dir, &["alpha".to_string(), "beta".to_string()])
+        .expect("app builds");
     app.arm_delay = Duration::ZERO;
     app
 }
@@ -58,8 +74,7 @@ fn write_manifest(dir: &Path, modules: &[(&str, &str)]) {
 }
 
 fn mock_app_many_groups() -> App {
-    let dir = std::env::temp_dir().join(format!("emc-test-groups-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let dir = unique_test_dir("groups");
     write_manifest(
         &dir,
         &[
@@ -76,7 +91,15 @@ fn mock_app_many_groups() -> App {
     for i in 0..6 {
         backend = backend.with_origin("brew", &format!("pkg{i}"), &[&format!("e{i}")]);
     }
-    App::new(Arc::new(backend), &dir).expect("app builds")
+    App::new_with_envs(
+        Arc::new(backend),
+        &dir,
+        &["e0", "e1", "e2", "e3", "e4", "e5"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>(),
+    )
+    .expect("app builds")
 }
 
 fn draw(app: &mut App, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>) {
@@ -456,6 +479,81 @@ fn step2_space_skips_a_package_this_time_and_the_apply_leaves_it_out() {
 }
 
 #[test]
+fn step2_skipping_a_package_with_a_kept_removal_is_blocked_and_explained() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"]);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    to_review(&mut app);
+    app.handle_key(&char_key(' '));
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "packages", "conflict stays in review");
+    assert!(probe.requests().is_empty());
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        screen.contains("Cannot skip packages while removing one"),
+        "{screen}"
+    );
+    app.handle_key(&char_key(' '));
+    assert!(!render(&mut app, 100, 30).contains("Cannot skip packages while removing one"));
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let request = &probe.requests()[0];
+    assert!(request.full_bootstrap);
+    assert!(request.packages_all);
+    assert_eq!(request.keep, vec!["brew:jq", "brew:old"]);
+}
+
+#[test]
+fn step3_retry_after_full_bootstrap_removal_failure_runs_bare_packages() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"])
+        .with_failure(crate::backend::ApplyPhase::Packages);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    start_apply(&mut app);
+    finish_apply(&mut app);
+    assert_eq!(app.screen_name(), "apply", "packages failed");
+    assert!(probe.requests()[0].full_bootstrap);
+    assert!(probe.requests()[0].packages_all);
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].run_base);
+    assert!(!requests[1].full_bootstrap);
+    assert!(requests[1].packages_all);
+    assert_eq!(requests[1].keep, vec!["brew:jq", "brew:old"]);
+    finish_apply(&mut app);
+}
+
+#[test]
+fn step3_review_with_a_kept_removal_requests_bare_packages_apply() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"])
+        .with_failure(crate::backend::ApplyPhase::Packages);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    start_apply(&mut app);
+    finish_apply(&mut app);
+    assert_eq!(app.screen_name(), "apply", "packages failed");
+    app.handle_key(&key(KeyCode::Esc));
+    assert_eq!(app.screen_name(), "packages");
+    wait_review(&mut app);
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].run_base);
+    assert!(!requests[1].full_bootstrap);
+    assert!(requests[1].packages_all);
+    assert_eq!(requests[1].keep, vec!["brew:jq", "brew:old"]);
+}
+
+#[test]
 fn step2_esc_goes_back_keeping_the_selection_and_q_exits_zero() {
     let mut app = mock_app();
     app.handle_key(&char_key('a'));
@@ -609,6 +707,8 @@ fn step3_package_failure_names_the_error_and_retries_only_packages() {
         requests[1],
         ApplyRequest {
             run_base: false,
+            full_bootstrap: false,
+            packages_all: false,
             ..requests[0].clone()
         }
     );
@@ -975,7 +1075,7 @@ fn exit_summary_after_a_stopped_apply_names_where_and_how_to_try_again() {
     );
     assert!(text.contains("To try again:"), "{text}");
     assert!(
-        text.contains("  $ mise -C /tmp/emc-mock-config -E alpha -E beta bootstrap packages apply"),
+        text.contains("  $ MISE_CONFIG_DIR=/tmp/emc-mock-config mise -C /tmp/emc-mock-config -E alpha -E beta bootstrap packages apply"),
         "{text}"
     );
     assert!(!text.contains("--skip packages"), "{text}");
@@ -1221,11 +1321,17 @@ const BANNED: &[&str] = &[
 
 fn banned_words(screen: &str) -> Vec<String> {
     let mut found = Vec::new();
+    let mut in_command = false;
     for line in screen.lines() {
         let trimmed = line.trim_start().trim_start_matches('│').trim_start();
         if trimmed.starts_with("$ ") {
+            in_command = true;
             continue;
         }
+        if in_command && !trimmed.is_empty() && line.starts_with("  ") {
+            continue;
+        }
+        in_command = false;
         let tokens: Vec<String> = line
             .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
             .filter(|t| !t.is_empty())
@@ -1323,7 +1429,12 @@ fn sentinel_app(line: &str) -> App {
     )
 }
 
+static CHECKPOINT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn with_checkpoint_mock(value: &str, body: impl FnOnce()) {
+    let _guard = CHECKPOINT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let previous = std::env::var("EMC_MOCK_CHECKPOINT").ok();
     unsafe { std::env::set_var("EMC_MOCK_CHECKPOINT", value) };
     body();
@@ -1480,12 +1591,11 @@ fn a_skip_lasts_for_one_apply() {
         settle_after_apply(&mut app);
         app.handle_key(&char_key('s'));
         wait_result(&mut app);
-        with_checkpoint_mock("ok", || {
-            app.handle_key(&key(KeyCode::Enter));
-            assert_eq!(app.screen_name(), "apply", "applies again");
-            finish_apply(&mut app);
-            wait_result(&mut app);
-        });
+        unsafe { std::env::set_var("EMC_MOCK_CHECKPOINT", "ok") };
+        app.handle_key(&key(KeyCode::Enter));
+        assert_eq!(app.screen_name(), "apply", "applies again");
+        finish_apply(&mut app);
+        wait_result(&mut app);
         let summary = app.exit_summary().join("\n");
         assert!(!summary.contains("Skipped"), "{summary}");
     });
@@ -1662,4 +1772,147 @@ fn dump_all_screens() {
             println!("===== {name} {w}x{h}\n{screen}");
         }
     }
+}
+
+#[test]
+fn selection_precedence_reads_miserc_local_then_mise_env_then_cli() {
+    let dir = unique_test_dir("selection");
+    write_manifest(
+        &dir,
+        &[("alpha", "First module"), ("beta", "Second module")],
+    );
+    std::fs::write(dir.join("miserc.local.toml"), "env = [\"beta\"]\n").expect("write local");
+    let envs = vec![
+        ModuleInfo {
+            name: "alpha".into(),
+            description: "First".into(),
+        },
+        ModuleInfo {
+            name: "beta".into(),
+            description: "Second".into(),
+        },
+    ];
+    assert_eq!(
+        select_modules(&dir, &[], None, &envs).unwrap(),
+        vec!["beta".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &[], Some("alpha"), &envs).unwrap(),
+        vec!["alpha".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &["alpha,beta".to_string()], Some("beta"), &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    std::fs::write(dir.join("miserc.local.toml"), "env = []\n").expect("write local");
+    assert!(select_modules(&dir, &[], None, &envs).unwrap().is_empty());
+}
+
+#[test]
+fn saved_selection_skips_a_local_file_without_env_and_expands_env_sets() {
+    let dir = unique_test_dir("selection-local");
+    write_manifest(
+        &dir,
+        &[("alpha", "First module"), ("beta", "Second module")],
+    );
+    let envs = vec![
+        ModuleInfo {
+            name: "alpha".into(),
+            description: "First".into(),
+        },
+        ModuleInfo {
+            name: "beta".into(),
+            description: "Second".into(),
+        },
+    ];
+    std::fs::write(dir.join("miserc.toml"), "env = [\"alpha\"]\n").expect("write shared");
+    std::fs::write(dir.join("miserc.local.toml"), "# local overrides only\n").expect("write local");
+    assert_eq!(
+        select_modules(&dir, &[], None, &envs).unwrap(),
+        vec!["alpha".to_string()]
+    );
+    std::fs::write(
+        dir.join("miserc.toml"),
+        "[env_sets]\nwork = [\"alpha\", \"beta\"]\n",
+    )
+    .expect("write env sets");
+    std::fs::write(dir.join("miserc.local.toml"), "env = [\"work\"]\n").expect("write local");
+    assert_eq!(
+        select_modules(&dir, &[], None, &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &[], Some("work"), &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &["work".to_string()], None, &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn miserc_symlink_refuses_startup() {
+    let dir = unique_test_dir("miserc-symlink");
+    write_manifest(&dir, &[("alpha", "First module")]);
+    let outside = dir.join("outside.toml");
+    std::fs::write(&outside, "env = [\"alpha\"]\n").expect("write outside");
+    std::os::unix::fs::symlink(&outside, dir.join("miserc.local.toml")).expect("symlink");
+    let backend: Arc<dyn Backend> = Arc::new(MockBackend::new());
+    let err = match App::new_with_envs(backend, &dir, &[]) {
+        Ok(_) => panic!("a symlinked miserc file must refuse startup"),
+        Err(error) => error.to_string(),
+    };
+    assert!(err.contains("miserc.local.toml"), "{err}");
+    assert!(err.contains("symlink"), "{err}");
+}
+
+#[test]
+fn package_review_query_failure_shows_a_visible_note() {
+    let mock = MockBackend::new()
+        .with_packages_error("mise exited 1")
+        .with_origin("brew", "jq", &["alpha"]);
+    let mut app = mock_app_with(mock);
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "modules");
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        screen.contains("Could not check packages:") && screen.contains("mise exited 1"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn save_key_persists_the_selection_and_shows_the_result() {
+    let mut app = mock_app();
+    app.handle_key(&char_key('s'));
+    assert!(
+        app.save_note()
+            .is_some_and(|message| message.contains("saved env")),
+        "{:?}",
+        app.save_note()
+    );
+    let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("saved env"), "{screen}");
+    assert!(
+        app.exit_code().is_none(),
+        "saving does not leave the console"
+    );
+}
+
+#[test]
+fn normal_apply_uses_one_full_bootstrap_and_does_not_pull() {
+    let mock = MockBackend::new().with_origin("brew", "jq", &["alpha"]);
+    let probe = mock.clone();
+    let mut app = mock_app_with(mock);
+    start_apply(&mut app);
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].full_bootstrap,
+        "normal apply is one full bootstrap"
+    );
+    assert!(!requests[0].update, "apply does not pull unexpectedly");
+    assert!(requests[0].upgrade);
 }

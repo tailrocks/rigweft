@@ -62,7 +62,7 @@ gh repo create OWNER/rigweft-config --private --source . --push
 /bin/bash -c "$(/usr/bin/curl -fsSL https://raw.githubusercontent.com/tailrocks/rigweft/main/bootstrap.sh)" bootstrap --config OWNER/rigweft-config
 ```
 
-Because the repository is private, stage 4 (repository access) may ask you to sign in with the GitHub CLI; see [First Mac setup](first-mac.md).
+Because the repository is private, stage 4 (repository access) may ask you to sign in through the GitHub CLI that mise provides; see [First Mac setup](first-mac.md).
 
 ## Keep secrets out
 

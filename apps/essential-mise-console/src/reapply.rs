@@ -1,13 +1,13 @@
 //! Applying again, but only what still differs.
 //!
-//! The plan is built from a [`StatusReport`](crate::status::StatusReport): pending packages go to
+//! The plan is built from a `StatusReport`: pending packages go to
 //! `bootstrap packages apply <specs>`, other pending areas go to
 //! `bootstrap --only <names>` through the explicit status-key to `--only`
-//! table in [`AreaKey`](crate::status::AreaKey). An area that has no `--only` name makes the base
+//! table in `AreaKey`. An area that has no `--only` name makes the base
 //! phase run in full (`--skip packages`) instead of guessing a name.
 //!
 //! The command the person sees and copies is formatted from the same argv the
-//! backend executes ([`Backend::phase1_argv`](crate::backend::Backend::phase1_argv) / [`Backend::phase2_argv`](crate::backend::Backend::phase2_argv)), so
+//! backend executes (`Backend::phase1_argv` / `Backend::phase2_argv`), so
 //! the two cannot drift apart.
 
 use crate::backend::{ApplyRequest, Backend};
@@ -33,9 +33,17 @@ pub fn plan(report: &StatusReport, envs: &[String]) -> Option<ReapplyPlan> {
     let mut specs: Vec<String> = Vec::new();
     let mut only: Vec<String> = Vec::new();
     let mut unmapped = Vec::new();
+    let mut packages_all = false;
     for area in pending {
         if area.key == AreaKey::Packages {
-            specs.extend(area.changes().into_iter().filter_map(|e| e.spec.clone()));
+            for entry in area.changes() {
+                if entry.wanted == "removed" {
+                    // A manager that cannot remove still warns on a bare
+                    // apply; naming an absent spec explicitly would fail it.
+                    packages_all = true;
+                }
+                specs.extend(entry.spec.clone());
+            }
             continue;
         }
         match area.key.only_name() {
@@ -65,6 +73,9 @@ pub fn plan(report: &StatusReport, envs: &[String]) -> Option<ReapplyPlan> {
         // again is not what was asked for.
         update: false,
         upgrade: false,
+        full_bootstrap: false,
+        packages_all,
+        prompt_secrets: false,
         dry_run: false,
     };
     Some(ReapplyPlan { request, unmapped })
@@ -82,6 +93,14 @@ pub fn commands(backend: &dyn Backend, request: &ApplyRequest) -> Vec<String> {
         ));
     }
     if let Some(argv) = backend.phase2_argv(request) {
+        lines.push(rerun_command(
+            backend.mise_bin(),
+            backend.config_dir(),
+            &request.envs,
+            &argv,
+        ));
+    }
+    if let Some(argv) = backend.phase3_argv(request) {
         lines.push(rerun_command(
             backend.mise_bin(),
             backend.config_dir(),
@@ -135,11 +154,27 @@ mod tests {
     }
 
     #[test]
+    fn absent_removals_use_a_bare_packages_apply_and_stay_pending() {
+        let raw = r#"{"packages":{"brew":{"available":true,"packages":[
+          {"package":"jq","desired_state":"present","state":"missing"},
+          {"package":"old","desired_state":"absent","state":"unexpectedly_installed"}]}}}"#;
+        let plan = plan(&report(raw), &["alpha".to_string()]).expect("pending");
+        assert!(plan.request.packages_all);
+        assert_eq!(plan.request.keep, vec!["brew:jq", "brew:old"]);
+        let backend = MiseBackend::new("/cfg").with_mise_bin("mise");
+        let shown = commands(&backend, &plan.request);
+        assert_eq!(
+            shown,
+            vec!["MISE_CONFIG_DIR=/cfg mise -C /cfg -E alpha bootstrap packages apply --yes"]
+        );
+    }
+
+    #[test]
     fn an_area_without_an_only_name_runs_the_whole_base_phase() {
-        let raw = r#"{"macos_login_items":{"entries":[{"path":"/Applications/Example App.app","state":"unset"}]},
+        let raw = r#"{"secrets":[{"name":"token","env":"TOKEN","state":"missing"}],
           "macos_defaults":{"entries":[{"domain":"d","key":"k","value":1,"current":"2","state":"differs"}]}}"#;
         let plan = plan(&report(raw), &["alpha".to_string()]).expect("pending");
-        assert_eq!(plan.unmapped, vec![AreaKey::LoginItems]);
+        assert_eq!(plan.unmapped, vec![AreaKey::Secrets]);
         assert!(plan.request.only_parts.is_empty(), "no partial --only");
         assert!(plan.request.run_base);
     }
@@ -157,9 +192,9 @@ mod tests {
                 None => assert!(
                     [
                         AreaKey::Secrets,
-                        AreaKey::UserServices,
-                        AreaKey::LoginItems,
-                        AreaKey::PluginDeps
+                        AreaKey::PluginDeps,
+                        AreaKey::CommandLineTools,
+                        AreaKey::FirstRunGrant
                     ]
                     .contains(&key),
                     "{key:?} has no --only name and is not declared full-apply"
@@ -176,8 +211,8 @@ mod tests {
         assert_eq!(
             shown,
             vec![
-                "mise -C /Users/test/.config/mise -E alpha bootstrap --only dotfiles,macos-defaults --yes",
-                "mise -C /Users/test/.config/mise -E alpha bootstrap packages apply brew:a brew:b --yes",
+                "MISE_CONFIG_DIR=/Users/test/.config/mise mise -C /Users/test/.config/mise -E alpha bootstrap --only dotfiles,macos-defaults --yes",
+                "MISE_CONFIG_DIR=/Users/test/.config/mise mise -C /Users/test/.config/mise -E alpha bootstrap packages apply brew:a brew:b --yes",
             ]
         );
         // The dry-run preview prints the argv the worker executes; it must

@@ -19,10 +19,14 @@ pub enum SourceKind {
 /// A normalized config repository source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSource {
-    /// Clone URL (`OWNER/REPO` expanded to a GitHub HTTPS URL).
+    /// Clone URL (`OWNER/REPO` expanded to a GitHub HTTPS URL), keeping any
+    /// `?ref=` suffix for display and identity matching; git operations use
+    /// [`ConfigSource::base_url`] plus [`ConfigSource::ref_name`].
     pub url: String,
     /// Transport class of [`ConfigSource::url`].
     pub kind: SourceKind,
+    /// Ref named by `?ref=` in the source, when present.
+    pub ref_name: Option<String>,
 }
 
 impl ConfigSource {
@@ -32,50 +36,99 @@ impl ConfigSource {
         let bad = || {
             format!(
                 "\"{input}\" is not a config source; use OWNER/REPO, an https:// URL, \
-                 an SSH URL (git@host:OWNER/REPO.git), or a file:// URL"
+                 an SSH URL (git@host:OWNER/REPO.git), or a file:// URL, optionally with ?ref=<branch>"
             )
         };
         if input.is_empty() {
             return Err(bad());
         }
-        if let Some(rest) = input.strip_prefix("file://") {
+        let (base, ref_name) = match input.split_once('?') {
+            Some((base, query)) => {
+                let Some(value) = query.strip_prefix("ref=") else {
+                    return Err(format!(
+                        "\"{input}\" has an unsupported query; only ?ref=<branch> is supported"
+                    ));
+                };
+                if value.contains('%') {
+                    return Err(format!(
+                        "\"{input}\" percent-encodes its ref; use the branch name directly, \
+                         for example ?ref=feature/one"
+                    ));
+                }
+                if value.is_empty()
+                    || value.contains('?')
+                    || value.contains('&')
+                    || value.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(format!(
+                        "\"{input}\" has an invalid ref; use a branch name without spaces"
+                    ));
+                }
+                (base, Some(value.to_string()))
+            }
+            None => (input, None),
+        };
+        if base.is_empty() {
+            return Err(bad());
+        }
+        let url = if let Some(ref_name) = &ref_name {
+            format!("{base}?ref={ref_name}")
+        } else {
+            base.to_string()
+        };
+        if let Some(rest) = base.strip_prefix("file://") {
             if rest.is_empty() {
                 return Err(bad());
             }
             return Ok(Self {
-                url: input.to_string(),
+                url,
                 kind: SourceKind::File,
+                ref_name,
             });
         }
-        if input.starts_with("https://") {
-            let kind = if github_slug(input).is_some() {
+        if base.starts_with("https://") {
+            let kind = if github_slug(base).is_some() {
                 SourceKind::GithubHttps
             } else {
                 SourceKind::OtherHttps
             };
             return Ok(Self {
-                url: input.to_string(),
+                url,
                 kind,
+                ref_name,
             });
         }
-        if input.starts_with("git@") || input.starts_with("ssh://") {
-            let kind = if github_slug(input).is_some() {
+        if base.starts_with("git@") || base.starts_with("ssh://") {
+            let kind = if github_slug(base).is_some() {
                 SourceKind::GithubSsh
             } else {
                 SourceKind::OtherSsh
             };
             return Ok(Self {
-                url: input.to_string(),
+                url,
                 kind,
+                ref_name,
             });
         }
-        if is_owner_repo(input) {
+        if is_owner_repo(base) {
             return Ok(Self {
-                url: format!("https://github.com/{input}.git"),
+                url: match &ref_name {
+                    Some(ref_name) => {
+                        format!("https://github.com/{base}.git?ref={ref_name}")
+                    }
+                    None => format!("https://github.com/{base}.git"),
+                },
                 kind: SourceKind::GithubHttps,
+                ref_name,
             });
         }
         Err(bad())
+    }
+
+    /// Clone/probe URL without the `?ref=` suffix. Git operations take the
+    /// ref separately (`git clone --branch <ref>`) or probe the repository.
+    pub fn base_url(&self) -> &str {
+        self.url.split_once('?').map_or(&self.url, |(base, _)| base)
     }
 
     /// Whether `origin` (a checkout's `remote get-url origin`) names the same
@@ -117,6 +170,7 @@ fn github_slug(url: &str) -> Option<String> {
 /// Comparison key: GitHub slug when available, else the URL without a
 /// trailing slash, `.git`, or `file://` prefix.
 fn identity(url: &str) -> String {
+    let url = url.split_once('?').map_or(url, |(base, _)| base);
     if let Some(slug) = github_slug(url) {
         return format!("github.com/{slug}");
     }
@@ -198,6 +252,25 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn ref_query_is_kept_for_mise_and_ignored_for_origin_matching() {
+        let s = parse("OWNER/REPO?ref=laptop");
+        assert_eq!(s.url, "https://github.com/OWNER/REPO.git?ref=laptop");
+        assert_eq!(s.base_url(), "https://github.com/OWNER/REPO.git");
+        assert_eq!(s.ref_name.as_deref(), Some("laptop"));
+        assert!(s.matches_origin("git@github.com:owner/repo.git"));
+        let url = parse("https://github.com/OWNER/REPO?ref=feature/one");
+        assert_eq!(url.url, "https://github.com/OWNER/REPO?ref=feature/one");
+        assert_eq!(url.ref_name.as_deref(), Some("feature/one"));
+        assert!(
+            ConfigSource::parse("https://github.com/OWNER/REPO?ref=feature%2Fone").is_err(),
+            "percent-encoded refs are rejected instead of passed undecoded to git"
+        );
+        assert!(ConfigSource::parse("OWNER/REPO?other=1").is_err());
+        assert!(ConfigSource::parse("OWNER/REPO?ref=").is_err());
+        assert!(ConfigSource::parse("OWNER/REPO?ref=a b").is_err());
     }
 
     #[test]

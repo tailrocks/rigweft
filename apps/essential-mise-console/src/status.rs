@@ -1,14 +1,15 @@
-//! Typed view of `mise bootstrap status --json`.
+//! Typed view of `mise bootstrap status --json` and
+//! `mise bootstrap settings status --json`.
 //!
 //! `status --json` is an *inventory*: every configured entry is listed, the
 //! satisfied ones included (`--missing` only changes the exit code). This
 //! module reduces each area to per-entry verdicts, so "up to date" means
 //! every entry reports a satisfied state and "needs changes" means at least
 //! one entry really differs. A shape or state string that is not recognised
-//! is [`Verdict::Unrecognized`](crate::status::Verdict::Unrecognized) (shown as "could not check"), never a
+//! is `Verdict::Unrecognized` (shown as "could not check"), never a
 //! difference.
 //!
-//! [`AreaKey`](crate::status::AreaKey) is also the single table that maps a status key to its
+//! `AreaKey` is also the single table that maps a status key to its
 //! user-facing label and to the `--only` name of `mise bootstrap`.
 
 use serde_json::Value;
@@ -24,6 +25,8 @@ pub enum AreaKey {
     Accounts,
     /// System files and directories.
     Files,
+    /// SSH authorized keys and client configuration.
+    Ssh,
     /// System services.
     Services,
     /// User-level services.
@@ -42,16 +45,34 @@ pub enum AreaKey {
     LoginItems,
     /// macOS preferences.
     MacosDefaults,
+    /// Hostname and timezone settings.
+    Host,
+    /// macOS power settings.
+    MacosPower,
+    /// macOS host expectation checks.
+    MacosExpect,
+    /// Spotlight indexing.
+    MacosSpotlight,
     /// macOS LaunchAgents.
     LaunchAgents,
+    /// macOS LaunchDaemons.
+    LaunchDaemons,
     /// systemd user units.
     SystemdUnits,
     /// The login shell.
     LoginShell,
     /// Tools managed by mise.
     Tools,
+    /// Tools installed for other accounts.
+    AccountTools,
+    /// Xcode Command Line Tools.
+    CommandLineTools,
+    /// Git and plugin settings from `[bootstrap.settings]`.
+    Settings,
     /// System dependencies of tools.
     PluginDeps,
+    /// A leftover temporary sudo grant from a remote first-run.
+    FirstRunGrant,
     /// A top-level key this console does not know.
     Other,
 }
@@ -74,6 +95,7 @@ const AREAS: &[(AreaKey, &str, Option<&str>, &str)] = &[
         "User accounts",
     ),
     (AreaKey::Files, "files", Some("files"), "System files"),
+    (AreaKey::Ssh, "ssh", Some("ssh"), "SSH trust"),
     (
         AreaKey::Services,
         "services",
@@ -83,7 +105,7 @@ const AREAS: &[(AreaKey, &str, Option<&str>, &str)] = &[
     (
         AreaKey::UserServices,
         "user_services",
-        None,
+        Some("services"),
         "User services",
     ),
     (
@@ -109,7 +131,7 @@ const AREAS: &[(AreaKey, &str, Option<&str>, &str)] = &[
     (
         AreaKey::LoginItems,
         "macos_login_items",
-        None,
+        Some("macos-defaults"),
         "Login items",
     ),
     (
@@ -118,11 +140,36 @@ const AREAS: &[(AreaKey, &str, Option<&str>, &str)] = &[
         Some("macos-defaults"),
         "macOS settings",
     ),
+    (AreaKey::Host, "host", Some("settings"), "Host settings"),
+    (
+        AreaKey::MacosPower,
+        "macos_power",
+        Some("macos-defaults"),
+        "macOS power settings",
+    ),
+    (
+        AreaKey::MacosExpect,
+        "macos_expect",
+        Some("macos-defaults"),
+        "macOS host checks",
+    ),
+    (
+        AreaKey::MacosSpotlight,
+        "macos_spotlight",
+        Some("macos-defaults"),
+        "Spotlight indexing",
+    ),
     (
         AreaKey::LaunchAgents,
         "launchd",
         Some("macos-launchd-agents"),
         "Launch agents",
+    ),
+    (
+        AreaKey::LaunchDaemons,
+        "launchd_daemons",
+        Some("macos-launchd-daemons"),
+        "Launch daemons",
     ),
     (
         AreaKey::SystemdUnits,
@@ -138,10 +185,34 @@ const AREAS: &[(AreaKey, &str, Option<&str>, &str)] = &[
     ),
     (AreaKey::Tools, "tools", Some("tools"), "Command-line tools"),
     (
+        AreaKey::AccountTools,
+        "account_tools",
+        Some("tools"),
+        "Tools for other accounts",
+    ),
+    (
+        AreaKey::CommandLineTools,
+        "command_line_tools",
+        None,
+        "Command Line Tools",
+    ),
+    (
+        AreaKey::Settings,
+        "settings",
+        Some("settings"),
+        "Git and plugin settings",
+    ),
+    (
         AreaKey::PluginDeps,
         "plugin_deps",
         None,
         "Tool dependencies",
+    ),
+    (
+        AreaKey::FirstRunGrant,
+        "first_run_grant",
+        None,
+        "Temporary sudo grant",
     ),
 ];
 
@@ -277,20 +348,11 @@ impl AreaStatus {
     }
 }
 
-/// Something the person may want to know that is not an area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Note {
-    /// `login_shell` is `null`: mise did not record a login-shell change.
-    LoginShellNotRecorded,
-}
-
 /// A typed `status --json` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
     /// Configured areas only (areas with no entries are left out).
     pub areas: Vec<AreaStatus>,
-    /// Non-area notes.
-    pub notes: Vec<Note>,
     /// Wall-clock time of the check, `HH:MM:SS`.
     pub checked_at: String,
 }
@@ -318,13 +380,14 @@ impl StatusReport {
             return Err(StatusParseError("expected a JSON object".to_string()));
         };
         let mut areas = Vec::new();
-        let mut notes = Vec::new();
         for (key, value) in object {
-            let area = AreaKey::from_status_key(key);
-            if area == AreaKey::LoginShell && value.is_null() {
-                notes.push(Note::LoginShellNotRecorded);
+            if key == "last_applied" {
                 continue;
             }
+            if key == "first_run_grant" && value.is_null() {
+                continue;
+            }
+            let area = AreaKey::from_status_key(key);
             if let Some(mut status) = parse_area(area, value) {
                 if area == AreaKey::Other {
                     status.raw_key = Some(key.clone());
@@ -336,9 +399,74 @@ impl StatusReport {
         areas.sort_by_key(|a| order(a.key));
         Ok(Self {
             areas,
-            notes,
             checked_at: checked_at.into(),
         })
+    }
+
+    /// Merge `mise bootstrap settings status --json` (a JSON array of
+    /// `{plugin,key,value,current,state}` rows) into the report as
+    /// [`AreaKey::Settings`]. An empty array adds nothing.
+    pub fn with_settings_json(mut self, raw: &str) -> Result<Self, StatusParseError> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|e| StatusParseError(e.to_string()))?;
+        if value.is_null() {
+            return Ok(self);
+        }
+        let Some(rows) = value.as_array() else {
+            return Err(StatusParseError(
+                "settings status --json: expected a JSON array".to_string(),
+            ));
+        };
+        if rows.is_empty() {
+            return Ok(self);
+        }
+        let entries: Vec<Entry> = rows
+            .iter()
+            .filter(|row| row.get("plugin").and_then(Value::as_str) != Some("host"))
+            .map(settings_entry)
+            .collect();
+        self.areas.retain(|a| a.key != AreaKey::Settings);
+        if !entries.is_empty() {
+            self.areas.push(AreaStatus {
+                key: AreaKey::Settings,
+                entries,
+                malformed: false,
+                raw_key: None,
+            });
+        }
+        let order = |key: AreaKey| AreaKey::all().position(|k| k == key).unwrap_or(usize::MAX);
+        self.areas.sort_by_key(|a| order(a.key));
+        Ok(self)
+    }
+
+    /// Merge `mise bootstrap secrets status --json` (a JSON array of
+    /// `{name,env,state}` rows) into the report as [`AreaKey::Secrets`]. The
+    /// ordinary `status --json` document always reports `secrets: []`, so this
+    /// second query is what makes missing inputs visible to `status`/`verify`.
+    pub fn with_secrets_json(mut self, raw: &str) -> Result<Self, StatusParseError> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|e| StatusParseError(e.to_string()))?;
+        if value.is_null() {
+            return Ok(self);
+        }
+        let Some(rows) = value.as_array() else {
+            return Err(StatusParseError(
+                "secrets status --json: expected a JSON array".to_string(),
+            ));
+        };
+        let entries: Vec<Entry> = rows.iter().map(secret_entry).collect();
+        self.areas.retain(|a| a.key != AreaKey::Secrets);
+        if !entries.is_empty() {
+            self.areas.push(AreaStatus {
+                key: AreaKey::Secrets,
+                entries,
+                malformed: false,
+                raw_key: None,
+            });
+        }
+        let order = |key: AreaKey| AreaKey::all().position(|k| k == key).unwrap_or(usize::MAX);
+        self.areas.sort_by_key(|a| order(a.key));
+        Ok(self)
     }
 
     /// Mark the packages in `skipped` (`manager:name`) as skipped this time.
@@ -388,7 +516,7 @@ impl StatusReport {
     }
 }
 
-/// Satisfied state strings (`set`, `applied`, `current`, `installed`, ...).
+/// Satisfied state strings, taken from mise's per-area state enums.
 const SATISFIED: &[&str] = &[
     "set",
     "applied",
@@ -402,11 +530,19 @@ const SATISFIED: &[&str] = &[
     "ok",
     "up-to-date",
     "up_to_date",
+    "satisfied",
+    "available",
+    "fnox",
+    "tracked",
+    "waiting",
+    "noop",
+    "unchanged",
+    "run",
 ];
 
 /// State strings that mean "applying would change this". The wording is
-/// taken from strings in `mise`; entries not listed here are
-/// [`Verdict::Unrecognized`] rather than guessed.
+/// taken from mise; entries not listed here are [`Verdict::Unrecognized`]
+/// rather than guessed.
 const DIFFERS: &[&str] = &[
     "unset",
     "differs",
@@ -437,13 +573,46 @@ const DIFFERS: &[&str] = &[
     "conflict",
     "not_cloned",
     "not cloned",
+    "source_missing",
+    "version_mismatch",
+    "unexpectedly_installed",
+    "options_mismatch",
+    "undeclared",
+    "unresolved",
+    "missing_from_shells",
+    "empty",
+    "invalid_unicode",
+    "leftover",
+    "create",
+    "update",
+    "remove",
 ];
 
 fn classify(state: Option<&str>) -> Verdict {
-    match state {
-        Some(s) if SATISFIED.contains(&s) => Verdict::Satisfied,
-        Some(s) if DIFFERS.contains(&s) => Verdict::Differs,
-        _ => Verdict::Unrecognized,
+    let Some(state) = state else {
+        return Verdict::Unrecognized;
+    };
+    let normalized = state.trim().to_ascii_lowercase();
+    // mise sometimes appends a reason in parentheses, such as
+    // `unknown (no zone)` or `differs (content)`.
+    let head = normalized
+        .split_once('(')
+        .map_or(normalized.as_str(), |(head, _)| head.trim());
+    if SATISFIED.contains(&normalized.as_str()) || SATISFIED.contains(&head) {
+        Verdict::Satisfied
+    } else if DIFFERS.contains(&normalized.as_str()) || DIFFERS.contains(&head) {
+        Verdict::Differs
+    } else {
+        Verdict::Unrecognized
+    }
+}
+
+fn classify_action(action: Option<&str>) -> Option<Verdict> {
+    match action? {
+        "noop" | "unchanged" | "run" => Some(Verdict::Satisfied),
+        "create" | "update" | "remove" => Some(Verdict::Differs),
+        "unknown" => Some(Verdict::Unrecognized),
+        _ => Some(Verdict::Unrecognized),
     }
 }
 
@@ -478,7 +647,26 @@ fn parse_area(key: AreaKey, value: &Value) -> Option<AreaStatus> {
         AreaKey::MacosDefaults => keyed(value, "entries", defaults_entry),
         AreaKey::LoginItems => keyed(value, "entries", login_item),
         AreaKey::LaunchAgents => keyed(value, "agents", generic_entry),
-        AreaKey::SystemdUnits => keyed(value, "units", generic_entry),
+        AreaKey::LaunchDaemons => keyed(value, "daemons", generic_entry),
+        AreaKey::SystemdUnits => keyed(value, "units", systemd_entry),
+        AreaKey::Host => list(value).map(|rows| rows.into_iter().map(host_entry).collect()),
+        AreaKey::MacosPower => keyed(value, "entries", power_entry),
+        AreaKey::MacosExpect => keyed(value, "entries", expect_entry),
+        AreaKey::MacosSpotlight => spotlight(value),
+        AreaKey::LoginShell => login_shell(value),
+        AreaKey::Secrets => list(value).map(|rows| rows.into_iter().map(secret_entry).collect()),
+        AreaKey::PluginDeps => {
+            list(value).map(|rows| rows.into_iter().map(plugin_dep_entry).collect())
+        }
+        AreaKey::ShellActivation => {
+            list(value).map(|rows| rows.into_iter().map(shell_entry).collect())
+        }
+        AreaKey::CommandLineTools => command_line_tools(value),
+        AreaKey::AccountTools => {
+            list(value).map(|rows| rows.into_iter().map(account_tool_entry).collect())
+        }
+        AreaKey::Settings => list(value).map(|rows| rows.into_iter().map(settings_entry).collect()),
+        AreaKey::FirstRunGrant => first_run_grant(value),
         _ => list(value).map(|rows| rows.into_iter().map(generic_entry).collect()),
     };
     match entries {
@@ -534,11 +722,43 @@ fn state_words(row: &Value) -> String {
     text(row, "state").map_or_else(|| "unknown".to_string(), |s| humanize(&s))
 }
 
+fn item_name(row: &Value) -> String {
+    if let Some(name) = row
+        .get("id")
+        .and_then(Value::as_object)
+        .and_then(|id| text(&Value::Object(id.clone()), "name"))
+    {
+        return name;
+    }
+    [
+        "name", "label", "id", "path", "target", "unit", "package", "key",
+    ]
+    .iter()
+    .find_map(|k| text(row, k))
+    .unwrap_or_else(|| "item".to_string())
+}
+
+fn resource_entry(row: &Value) -> Entry {
+    let item = item_name(row);
+    let verdict = classify_action(text(row, "action").as_deref())
+        .unwrap_or_else(|| classify(text(row, "state").as_deref()));
+    let now = text(row, "current").unwrap_or_else(|| state_words(row));
+    let wanted = text(row, "desired").unwrap_or_else(|| "ok".to_string());
+    Entry {
+        item,
+        spec: None,
+        verdict,
+        now,
+        wanted,
+        skipped: false,
+    }
+}
+
 fn generic_entry(row: &Value) -> Entry {
-    let name = ["name", "label", "id", "path", "target", "unit", "package"]
-        .iter()
-        .find_map(|k| text(row, k))
-        .unwrap_or_else(|| "item".to_string());
+    if row.get("current").is_some() || row.get("desired").is_some() || row.get("action").is_some() {
+        return resource_entry(row);
+    }
+    let name = item_name(row);
     entry(name, text(row, "state").as_deref(), state_words(row), "ok")
 }
 
@@ -565,6 +785,7 @@ fn login_item(row: &Value) -> Entry {
     let state = text(row, "state");
     let now = match state.as_deref() {
         Some("unset" | "missing" | "not_set" | "absent") => "missing".to_string(),
+        Some("undeclared") => "undeclared".to_string(),
         _ => state_words(row),
     };
     entry(name, state.as_deref(), now, "present")
@@ -584,6 +805,172 @@ fn defaults_entry(row: &Value) -> Entry {
     entry(item, text(row, "state").as_deref(), now, &wanted)
 }
 
+fn host_entry(row: &Value) -> Entry {
+    let item = text(row, "key").unwrap_or_else(|| "host".to_string());
+    let wanted = row.get("value").map_or_else(|| "ok".to_string(), scalar);
+    let now = row.get("current").map_or_else(|| state_words(row), scalar);
+    entry(item, text(row, "state").as_deref(), now, &wanted)
+}
+
+fn power_entry(row: &Value) -> Entry {
+    let item = text(row, "name").unwrap_or_else(|| "power setting".to_string());
+    let wanted = row.get("value").map_or_else(|| "set".to_string(), scalar);
+    let now = row.get("current").map_or_else(|| state_words(row), scalar);
+    entry(item, text(row, "state").as_deref(), now, &wanted)
+}
+
+fn expect_entry(row: &Value) -> Entry {
+    let item = text(row, "name").unwrap_or_else(|| "host check".to_string());
+    let wanted = row.get("expected").map_or_else(|| "ok".to_string(), scalar);
+    let now = row.get("current").map_or_else(|| state_words(row), scalar);
+    entry(item, text(row, "state").as_deref(), now, &wanted)
+}
+
+fn spotlight(value: &Value) -> Result<Vec<Entry>, ()> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        Value::Object(_) => {
+            let state = text(value, "state");
+            let now = text(value, "current").unwrap_or_else(|| state_words(value));
+            let wanted = match value.get("indexing").and_then(Value::as_bool) {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => "ok".to_string(),
+            };
+            Ok(vec![entry(
+                "Spotlight indexing".to_string(),
+                state.as_deref(),
+                now,
+                &wanted,
+            )])
+        }
+        _ => Err(()),
+    }
+}
+
+fn login_shell(value: &Value) -> Result<Vec<Entry>, ()> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Ok(Vec::new());
+            }
+            let state = text(value, "state");
+            let now = text(value, "current")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| state_words(value));
+            let wanted = text(value, "shell")
+                .or_else(|| text(value, "resolved"))
+                .unwrap_or_else(|| "configured".to_string());
+            Ok(vec![entry(
+                "Login shell".to_string(),
+                state.as_deref(),
+                now,
+                &wanted,
+            )])
+        }
+        _ => Err(()),
+    }
+}
+
+fn secret_entry(row: &Value) -> Entry {
+    let item = text(row, "name").unwrap_or_else(|| "secret".to_string());
+    let state = text(row, "state");
+    let now = match text(row, "env").filter(|env| !env.is_empty()) {
+        Some(env) => format!("{env}: {}", state_words(row)),
+        None => state_words(row),
+    };
+    entry(item, state.as_deref(), now, "available")
+}
+
+fn plugin_dep_entry(row: &Value) -> Entry {
+    let tool = text(row, "tool").unwrap_or_else(|| "tool".to_string());
+    let dep = text(row, "dependency").unwrap_or_else(|| "dependency".to_string());
+    let item = format!("{tool}: {dep}");
+    let state = text(row, "state");
+    let now = text(row, "found")
+        .filter(|found| !found.is_empty())
+        .unwrap_or_else(|| state_words(row));
+    entry(item, state.as_deref(), now, "satisfied")
+}
+
+fn shell_entry(row: &Value) -> Entry {
+    let item = text(row, "target").unwrap_or_else(|| "shell activation".to_string());
+    let state = text(row, "state");
+    let now = match text(row, "reason").filter(|r| !r.is_empty()) {
+        Some(reason) => reason,
+        None => state_words(row),
+    };
+    entry(item, state.as_deref(), now, "applied")
+}
+
+fn command_line_tools(value: &Value) -> Result<Vec<Entry>, ()> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(_) => {
+            let state = text(value, "state");
+            let now = text(value, "path").unwrap_or_else(|| state_words(value));
+            Ok(vec![entry(
+                "Xcode Command Line Tools".to_string(),
+                state.as_deref(),
+                now,
+                "installed",
+            )])
+        }
+        _ => Err(()),
+    }
+}
+
+fn account_tool_entry(row: &Value) -> Entry {
+    let account = text(row, "account").unwrap_or_else(|| "account".to_string());
+    let tool = text(row, "tool").unwrap_or_else(|| "tool".to_string());
+    let state = text(row, "state");
+    let now = match text(row, "reason").filter(|r| !r.is_empty()) {
+        Some(reason) => format!("{} ({reason})", state_words(row)),
+        None => text(row, "path").unwrap_or_else(|| state_words(row)),
+    };
+    entry(
+        format!("{account}: {tool}"),
+        state.as_deref(),
+        now,
+        "installed",
+    )
+}
+
+fn settings_entry(row: &Value) -> Entry {
+    let plugin = text(row, "plugin").unwrap_or_default();
+    let key = text(row, "key").unwrap_or_default();
+    let item = format!("{plugin} {key}").trim().to_string();
+    let item = if item.is_empty() {
+        "setting".to_string()
+    } else {
+        item
+    };
+    let now = row
+        .get("current")
+        .map_or_else(|| "unset".to_string(), scalar);
+    let wanted = row.get("value").map_or_else(|| "set".to_string(), scalar);
+    entry(item, text(row, "state").as_deref(), now, &wanted)
+}
+
+fn first_run_grant(value: &Value) -> Result<Vec<Entry>, ()> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(_) => {
+            let state = text(value, "state");
+            let item = text(value, "message")
+                .or_else(|| text(value, "path"))
+                .unwrap_or_else(|| "temporary sudo grant".to_string());
+            let now = text(value, "user")
+                .map(|user| format!("{} ({user})", state_words(value)))
+                .unwrap_or_else(|| state_words(value));
+            Ok(vec![entry(item, state.as_deref(), now, "removed")])
+        }
+        _ => Err(()),
+    }
+}
+
 fn dotfiles(value: &Value) -> Result<Vec<Entry>, ()> {
     match value {
         Value::Null => Ok(Vec::new()),
@@ -591,12 +978,11 @@ fn dotfiles(value: &Value) -> Result<Vec<Entry>, ()> {
             let mut rows = Vec::new();
             for row in array(value, "files").into_iter().flatten() {
                 let name = text(row, "target").unwrap_or_else(|| "file".to_string());
-                rows.push(entry(
-                    name,
-                    text(row, "state").as_deref(),
-                    state_words(row),
-                    "applied",
-                ));
+                let now = match text(row, "reason").filter(|r| !r.is_empty()) {
+                    Some(reason) => reason,
+                    None => state_words(row),
+                };
+                rows.push(entry(name, text(row, "state").as_deref(), now, "applied"));
             }
             for row in array(value, "edits").into_iter().flatten() {
                 let name = text(row, "path").unwrap_or_else(|| "file".to_string());
@@ -618,10 +1004,16 @@ fn tools(value: &Value) -> Result<Vec<Entry>, ()> {
         .into_iter()
         .map(|row| {
             let name = text(row, "tool").unwrap_or_else(|| "tool".to_string());
-            let verdict = match row.get("installed").and_then(Value::as_bool) {
-                Some(true) => Verdict::Satisfied,
-                Some(false) => Verdict::Differs,
-                None => Verdict::Unrecognized,
+            let state = text(row, "state");
+            let verdict = match classify(state.as_deref()) {
+                Verdict::Unrecognized => match row.get("installed").and_then(Value::as_bool) {
+                    Some(true) => Verdict::Satisfied,
+                    Some(false) if state.as_deref() == Some("missing") => Verdict::Differs,
+                    Some(false) if state.is_none() => Verdict::Differs,
+                    Some(false) => Verdict::Unrecognized,
+                    None => Verdict::Unrecognized,
+                },
+                other => other,
             };
             Entry {
                 item: name,
@@ -637,6 +1029,29 @@ fn tools(value: &Value) -> Result<Vec<Entry>, ()> {
             }
         })
         .collect())
+}
+
+fn systemd_entry(row: &Value) -> Entry {
+    let item = text(row, "name").unwrap_or_else(|| "unit".to_string());
+    let wanted = if row.get("desired").and_then(Value::as_bool) == Some(false) {
+        "inactive".to_string()
+    } else {
+        "active".to_string()
+    };
+    let now = text(row, "path").unwrap_or_else(|| state_words(row));
+    let verdict = match row.get("desired").and_then(Value::as_bool) {
+        Some(true) => Verdict::Satisfied,
+        Some(false) => Verdict::Differs,
+        None => classify(text(row, "state").as_deref()),
+    };
+    Entry {
+        item,
+        spec: None,
+        verdict,
+        now,
+        wanted,
+        skipped: false,
+    }
 }
 
 /// `packages` is `{manager: {available, packages: [...]}}`. A manager that
@@ -657,31 +1072,45 @@ fn packages(value: &Value) -> Result<Vec<Entry>, ()> {
             .get("available")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let reason = text(section, "reason");
         for row in array(section, "packages").into_iter().flatten() {
-            let name = text(row, "package").unwrap_or_else(|| "package".to_string());
+            let package = text(row, "package").unwrap_or_else(|| "package".to_string());
+            let name = text(row, "name").unwrap_or_else(|| package.clone());
             let state = text(row, "state");
             let desired = text(row, "desired_state").unwrap_or_else(|| "present".to_string());
-            let installed = state.as_deref() == Some("installed");
-            let verdict = if !available {
+            let verdict = if !available || state.as_deref() == Some("skipped") {
                 Verdict::Unrecognized
             } else if desired == "absent" {
-                if installed {
-                    Verdict::Differs
-                } else {
-                    Verdict::Satisfied
+                match state.as_deref() {
+                    Some("absent") => Verdict::Satisfied,
+                    Some("unexpectedly_installed" | "installed") => Verdict::Differs,
+                    Some("missing") => Verdict::Satisfied,
+                    Some("error") => Verdict::Differs,
+                    other => classify(other),
                 }
             } else {
-                classify(state.as_deref())
+                match state.as_deref() {
+                    Some("error") => Verdict::Differs,
+                    other => classify(other),
+                }
             };
+            let mut now = if available {
+                state_words(row)
+            } else {
+                "manager not available".to_string()
+            };
+            if !available && let Some(reason) = &reason {
+                now = format!("manager not available ({reason})");
+            } else if verdict == Verdict::Differs
+                && let Some(reason) = text(row, "reason").filter(|r| !r.is_empty())
+            {
+                now = format!("{now} ({reason})");
+            }
             rows.push(Entry {
-                spec: Some(format!("{manager}:{name}")),
+                spec: Some(format!("{manager}:{package}")),
                 item: name,
                 verdict,
-                now: if available {
-                    state_words(row)
-                } else {
-                    "manager not available".to_string()
-                },
+                now,
                 wanted: if desired == "absent" {
                     "removed".to_string()
                 } else {
@@ -746,10 +1175,10 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_areas_are_not_listed_and_login_shell_null_is_a_note() {
+    fn unconfigured_areas_are_not_listed_and_null_login_shell_is_not_a_note() {
         let report = StatusReport::parse(&fixture("status-applied.json"), "t").unwrap();
         assert!(report.areas.iter().all(|a| a.key != AreaKey::Accounts));
-        assert_eq!(report.notes, vec![Note::LoginShellNotRecorded]);
+        assert!(report.areas.iter().all(|a| a.key != AreaKey::LoginShell));
     }
 
     #[test]
@@ -810,6 +1239,166 @@ mod tests {
     }
 
     #[test]
+    fn resource_objects_with_actions_are_understood() {
+        let raw = r#"{
+          "files":[
+            {"id":{"kind":"file","name":"/etc/a"},"current":"present","desired":"present","action":"noop"},
+            {"id":{"kind":"file","name":"/etc/b"},"current":"absent","desired":"present","action":"create"}
+          ],
+          "accounts":[{"id":{"kind":"user","name":"admin"},"current":"absent","desired":"present","action":"create"}],
+          "services":[{"id":{"kind":"service","name":"sshd"},"current":"loaded","desired":"loaded","action":"update"}],
+          "user_services":[{"name":"sync","scope":"user","current":"not installed","desired":"loaded","action":"create","requires_tools":false,"restart":"never"}],
+          "firewall":[{"id":{"kind":"firewall","name":"default"},"current":"off","desired":"on","action":"update"}],
+          "compose":[{"id":{"kind":"compose","name":"app"},"current":"stopped","desired":"running","action":"create"}],
+          "ssh":[{"id":{"kind":"ssh-key","name":"user"},"current":"absent","desired":"present","action":"create"}],
+          "last_applied":{"schema":1,"mise_version":"2026.12.21","steps":{}},
+          "first_run_grant":null
+        }"#;
+        let report = StatusReport::parse(raw, "t").unwrap();
+        assert_eq!(area(&report, AreaKey::Files).changes().len(), 1);
+        assert_eq!(area(&report, AreaKey::Accounts).changes()[0].item, "admin");
+        assert_eq!(area(&report, AreaKey::Services).changes().len(), 1);
+        assert_eq!(
+            area(&report, AreaKey::UserServices).changes()[0].item,
+            "sync"
+        );
+        assert_eq!(area(&report, AreaKey::Firewall).changes().len(), 1);
+        assert_eq!(area(&report, AreaKey::Compose).changes().len(), 1);
+        assert_eq!(area(&report, AreaKey::Ssh).changes().len(), 1);
+        assert!(report.needs_changes().len() == 7);
+        assert!(report.areas.iter().all(|a| a.key != AreaKey::Other));
+        assert!(report.areas.iter().all(|a| a.key != AreaKey::FirstRunGrant));
+    }
+
+    #[test]
+    fn spotlight_and_login_shell_objects_are_checked() {
+        let raw = r#"{
+          "macos_spotlight":{"available":true,"indexing":true,"current":"off (Macintosh HD)","state":"differs","volumes":[{"volume":"Macintosh HD","indexing":"off"}]},
+          "login_shell":{"available":true,"shell":"/bin/zsh","resolved":"/bin/zsh","user":"me","current":"/bin/bash","shell_listed":true,"state":"differs"}
+        }"#;
+        let report = StatusReport::parse(raw, "t").unwrap();
+        let spotlight = area(&report, AreaKey::MacosSpotlight);
+        assert_eq!(spotlight.total(), 1);
+        assert_eq!(spotlight.changes()[0].wanted, "on");
+        assert_eq!(
+            area(&report, AreaKey::LoginShell).changes()[0].item,
+            "Login shell"
+        );
+        assert_eq!(report.needs_changes().len(), 2);
+    }
+
+    #[test]
+    fn host_power_expect_and_launchd_daemons_are_areas() {
+        let raw = r#"{
+          "host":[{"key":"hostname","value":"mac","current":"old","state":"differs"}],
+          "macos_power":{"available":true,"entries":[{"name":"sleep","value":0,"current":"10","state":"differs"}]},
+          "macos_expect":{"available":true,"entries":[{"name":"filevault","expected":"on","current":"off","state":"differs"}]},
+          "launchd_daemons":{"available":true,"daemons":[{"name":"mac-limits","label":"dev.mise.mac-limits","path":"/Library/LaunchDaemons/dev.mise.mac-limits.plist","loaded":false,"state":"missing"}]}
+        }"#;
+        let report = StatusReport::parse(raw, "t").unwrap();
+        assert_eq!(area(&report, AreaKey::Host).changes()[0].wanted, "mac");
+        assert_eq!(
+            area(&report, AreaKey::MacosPower).changes()[0].item,
+            "sleep"
+        );
+        assert_eq!(
+            area(&report, AreaKey::MacosExpect).changes()[0].wanted,
+            "on"
+        );
+        assert_eq!(
+            area(&report, AreaKey::LaunchDaemons).changes()[0].item,
+            "mac-limits"
+        );
+        assert_eq!(report.needs_changes().len(), 4);
+    }
+
+    #[test]
+    fn settings_json_skips_host_and_secrets_json_merges_as_an_area() {
+        let report = StatusReport::parse(
+            r#"{"host":[{"key":"hostname","value":"mac","current":"old","state":"differs"}],"secrets":[]}"#,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(area(&report, AreaKey::Host).health(), Health::NeedsChanges);
+        let report = report
+            .with_settings_json(
+                r#"[{"plugin":"host","key":"hostname","value":"mac","current":"old","state":"differs"},{"plugin":"git","key":"user.name","value":"Test","current":"Old","state":"differs"}]"#,
+            )
+            .unwrap();
+        let settings = area(&report, AreaKey::Settings);
+        assert_eq!(settings.total(), 1, "host is reported in its own area");
+        assert_eq!(settings.changes()[0].item, "git user.name");
+        assert_eq!(report.needs_changes().len(), 2);
+        let report = report
+            .with_secrets_json(r#"[{"name":"token","env":"TOKEN","state":"missing"}]"#)
+            .unwrap();
+        let secrets = area(&report, AreaKey::Secrets);
+        assert_eq!(secrets.health(), Health::NeedsChanges);
+        assert_eq!(secrets.changes()[0].item, "token");
+        assert!(
+            report
+                .needs_changes()
+                .iter()
+                .any(|a| a.key == AreaKey::Secrets)
+        );
+    }
+
+    #[test]
+    fn packages_match_mise_package_states_and_desired_absence() {
+        let raw = r#"{"packages":{"brew":{"available":true,"packages":[
+          {"package":"a","desired_state":"present","state":"installed"},
+          {"package":"b","desired_state":"present","state":"missing"},
+          {"package":"c","desired_state":"present","state":"version_mismatch"},
+          {"package":"d","desired_state":"present","state":"options_mismatch"},
+          {"package":"e","desired_state":"present","state":"needs_repair"},
+          {"package":"f","desired_state":"present","state":"error","reason":"network"},
+          {"package":"g","desired_state":"absent","state":"absent"},
+          {"package":"h","desired_state":"absent","state":"unexpectedly_installed"},
+          {"package":"123","name":"PDF Expert","desired_state":"present","state":"missing"}
+        ]}}}"#;
+        let report = StatusReport::parse(raw, "t").unwrap();
+        let packages = area(&report, AreaKey::Packages);
+        let changes: Vec<_> = packages
+            .changes()
+            .iter()
+            .map(|e| e.spec.clone().unwrap())
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                "brew:b", "brew:c", "brew:d", "brew:e", "brew:f", "brew:h", "brew:123"
+            ]
+        );
+        let pdf = packages
+            .entries
+            .iter()
+            .find(|e| e.spec.as_deref() == Some("brew:123"))
+            .unwrap();
+        assert_eq!(pdf.item, "PDF Expert");
+        assert_eq!(packages.total(), 9);
+    }
+
+    #[test]
+    fn packages_skipped_by_unavailable_manager_are_unknown() {
+        let raw = r#"{"packages":{"apt":{"available":false,"reason":"no apt","packages":[
+          {"package":"a","desired_state":"present","state":"skipped"}]}}}"#;
+        let report = StatusReport::parse(raw, "t").unwrap();
+        assert_eq!(area(&report, AreaKey::Packages).health(), Health::Unknown);
+    }
+
+    #[test]
+    fn settings_json_is_merged_as_an_area() {
+        let report = StatusReport::parse("{}", "t")
+            .unwrap()
+            .with_settings_json(r#"[{"plugin":"git","key":"user.name","value":"Test","current":"Old","state":"differs"},{"plugin":"git","key":"pull.rebase","value":"false","current":"false","state":"set"}]"#)
+            .unwrap();
+        let settings = area(&report, AreaKey::Settings);
+        assert_eq!(settings.total(), 2);
+        assert_eq!(settings.changes()[0].item, "git user.name");
+        assert_eq!(report.needs_changes().len(), 1);
+    }
+
+    #[test]
     fn omitted_packages_never_count() {
         let raw = r#"{"packages":{"brew":{"available":true,"packages":[
           {"package":"a","desired_state":"present","state":"installed"},
@@ -828,14 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_package_manager_is_unknown() {
-        let raw = r#"{"packages":{"apt":{"available":false,"packages":[
-          {"package":"a","desired_state":"present","state":"missing"}]}}}"#;
-        let report = StatusReport::parse(raw, "t").unwrap();
-        assert_eq!(area(&report, AreaKey::Packages).health(), Health::Unknown);
-    }
-
-    #[test]
     fn every_status_key_has_a_label_and_a_declared_only_name() {
         for key in AreaKey::all() {
             assert!(!key.label().is_empty());
@@ -846,6 +1427,11 @@ mod tests {
             AreaKey::ShellActivation.only_name(),
             Some("mise-shell-activate")
         );
-        assert_eq!(AreaKey::LoginItems.only_name(), None);
+        assert_eq!(AreaKey::LoginItems.only_name(), Some("macos-defaults"));
+        assert_eq!(AreaKey::UserServices.only_name(), Some("services"));
+        assert_eq!(
+            AreaKey::LaunchDaemons.only_name(),
+            Some("macos-launchd-daemons")
+        );
     }
 }

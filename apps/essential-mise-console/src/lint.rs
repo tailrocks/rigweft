@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::metadata::{
-    ModuleMeta, Problem, REPO_FILE, RepoMeta, module_file, module_names, stray_problems,
+    MODULE_NAME_RULE, ModuleMeta, Problem, REPO_FILE, RepoMeta, invalid_module_files, module_file,
+    module_names, stray_problems,
 };
 
 /// Check `config_dir`; returns one human-readable line per problem
@@ -20,6 +21,9 @@ pub fn lint(config_dir: &Path) -> Vec<String> {
         problems.extend(check_header(config_dir, file));
     }
     let mut lines: Vec<String> = problems.iter().map(Problem::to_string).collect();
+    for file in invalid_module_files(config_dir) {
+        lines.push(Problem::new(&file, 0, MODULE_NAME_RULE).to_string());
+    }
 
     check_toml_files(config_dir, &mut lines);
     check_dotfile_sources(config_dir, &modules, &mut lines);
@@ -215,6 +219,19 @@ mod tests {
     #[test]
     fn starter_template_passes() {
         assert_eq!(lint(&starter()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn invalid_module_filename_is_a_lint_error() {
+        let dir = scratch("bad-module-name");
+        write(&dir, "config.a b.toml", "#: description = \"bad\"\n");
+        let problems = lint(&dir);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("config.a b.toml") && p.contains("module name")),
+            "{problems:?}"
+        );
     }
 
     fn write(dir: &Path, file: &str, text: &str) {

@@ -18,8 +18,8 @@ The config repository is checked out as the mise global config directory (`~/.co
 1. `bootstrap.sh` (the launcher, called stage 0) checks for Apple silicon and macOS 27.2 or newer, downloads the console release it pins (`EMC_VERSION`), verifies its SHA-256 (`EMC_SHA256`), and runs `essential-mise-console setup` with the arguments you gave it, including `--config OWNER/REPO`.
 2. `setup` runs six stages: Command Line Tools, Homebrew, mise, repository access, adoption of the config repository, and the base modules (`#: base = true`).
 3. The console reads the `#:` headers of the config files for the module catalogue and descriptions, never a hardcoded list.
-4. You pick modules in the TUI. The console runs stock `mise bootstrap` with `-E <module>` selections as `MISE_CEILING_PATHS=<config_dir> mise -C <config_dir> ...`, so projects outside the config directory cannot contribute resources.
-5. Use the untracked `miserc.local.toml` in the config checkout to select modules for future shells. The console starts each interactive run with every module selected. Deselect modules to exclude them from this run.
+4. You pick modules in the TUI. The console starts from the selection saved in `miserc.local.toml` (or `miserc.toml`), then `$MISE_ENV`, then `-E` flags; with none of those every module starts selected. Press `s` to save the selection to the untracked `miserc.local.toml`, keeping other entries.
+5. The console runs stock `mise bootstrap` with `-E <module>` selections as `MISE_CONFIG_DIR=<config_dir> MISE_CEILING_PATHS=<config_dir> mise -C <config_dir> ...`, so projects outside the config directory cannot contribute resources.
 
 The console never reimplements install logic: packages, dotfiles, repositories, hooks, status, and unapply stay in mise.
 

@@ -8,7 +8,7 @@ config repository. This directory becomes `~/.config/mise` on your Mac.
 | Path | Purpose |
 | --- | --- |
 | `config.toml` | Shared mise settings. Its `#:` header names the repository. Not a module. |
-| `config.<name>.toml` | One file per module. Its `#:` header describes it. Select with `mise -E <name>`. |
+| `config.<name>.toml` | One file per module. Its `#:` header describes it. Names start with an ASCII letter or digit and use only letters, digits, `_`, `-`, or `.`. Select with `mise -E <name>`. |
 | `dotfiles/` | Files that module `[dotfiles]` entries copy into place. |
 | `PIN-EXCEPTIONS.md` | Lists entries that cannot be version-pinned and why. A convention; the engine does not read it. |
 | `.gitignore` | Keeps `miserc.local.toml` and secrets out of git. |
@@ -21,7 +21,9 @@ the TUI does not list it. `terminal` is an ordinary module the TUI offers.
 1. Copy this directory to a new folder and run `git init`.
 2. Edit the `#:` header of `config.toml`: set `name`. For every
    `config.<name>.toml` you add, start the file with a
-   `#: description = "..."` line; the module name is the file name.
+   `#: description = "..."` line; the module name is the file name and must
+   start with an ASCII letter or digit, using only letters, digits, `_`, `-`,
+   or `.`.
 3. Check your work: `essential-mise-console lint --config-dir .` (how to get the binary: the engine's `docs/create-your-config.md`).
 4. Pin versions where the package manager allows it, and keep `PIN-EXCEPTIONS.md` in step with the `# pin-exception:` comments.
 5. Push it to a private repository and run the engine's `bootstrap.sh` with

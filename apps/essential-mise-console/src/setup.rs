@@ -6,6 +6,7 @@
 //! `--dry-run` prints it with zero subprocesses, and the executor narrates
 //! from the same plan.
 
+use crate::backend::terminate_process_group;
 use crate::cli::{Cli, EXIT_ERROR, EXIT_OK, resolve_config_dir};
 use crate::metadata::{Manifest, check_min_console};
 use crate::source::{ConfigSource, SourceKind};
@@ -26,9 +27,20 @@ pub const MISSING_CONFIG_MESSAGE: &str =
 
 const BREW_BIN: &str = "/opt/homebrew/bin/brew";
 const BREW_PREFIX: &str = "/opt/homebrew";
+/// Pinned GitHub CLI used when a private GitHub HTTPS repository needs a
+/// browser sign-in; never resolve `latest` during a credential-bearing step.
+pub const GH_VERSION: &str = "2.108.0";
+const GH_EXEC_FLAGS: &[&str] = &["--no-config", "--no-env", "--no-hooks", "exec"];
 
-/// Homebrew-installed GitHub CLI, used by the repository-access fallback.
-const GH_BIN: &str = "/opt/homebrew/bin/gh";
+/// argv for a pinned `gh` invocation through mise with project config, env,
+/// and hooks disabled.
+fn gh_exec_args(gh_args: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = GH_EXEC_FLAGS.iter().map(|a| a.to_string()).collect();
+    args.push(format!("gh@{GH_VERSION}"));
+    args.extend(["--".to_string(), "gh".to_string()]);
+    args.extend(gh_args.iter().map(|a| a.to_string()));
+    args
+}
 
 /// Resolve the setup executable even before the standalone installation exists.
 pub fn resolve_mise_bin(
@@ -69,7 +81,7 @@ impl SetupConfig {
     /// Resolve from parsed CLI globals and the `--config` value (falling back
     /// to `ESSENTIAL_MISE_CONFIG`). `Err` is a user-facing message.
     pub fn from_cli(cli: &Cli, config_arg: Option<&str>) -> Result<Self, String> {
-        let config_dir = resolve_config_dir(cli.config_dir.as_deref());
+        let config_dir = resolve_config_dir(cli.config_dir.as_deref())?;
         let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set.".to_string())?;
         let mise_bin = resolve_mise_bin(cli.mise.as_deref())?;
         let from_env = std::env::var("ESSENTIAL_MISE_CONFIG")
@@ -122,10 +134,22 @@ impl SetupCommand {
     }
 }
 
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@%+".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 impl std::fmt::Display for SetupCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (key, value) in &self.env {
-            write!(f, "{key}={value} ")?;
+            write!(f, "{key}={} ", shell_word(value))?;
         }
         write!(f, "{}", self.program)?;
         for a in &self.args {
@@ -148,13 +172,34 @@ pub struct SetupStage {
     pub commands: Vec<SetupCommand>,
 }
 
-/// `git ls-remote` probe for a source, never prompting for credentials.
+/// `git ls-remote` probe for a source, never prompting for credentials and
+/// never hanging on SSH authentication.
 fn probe_command(url: &str) -> SetupCommand {
     SetupCommand {
-        env: vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())],
+        env: vec![
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            (
+                "GIT_SSH_COMMAND".to_string(),
+                "ssh -o BatchMode=yes -o ConnectTimeout=10".to_string(),
+            ),
+        ],
         program: "/usr/bin/git".to_string(),
         args: vec!["ls-remote".to_string(), url.to_string()],
     }
+}
+
+/// Probe that a branch exists before adoption clones it, so a tag or missing
+/// branch fails without leaving a detached checkout in the config directory.
+fn branch_probe_command(url: &str, ref_name: &str) -> SetupCommand {
+    let mut command = probe_command(url);
+    command.args = vec![
+        "ls-remote".to_string(),
+        "--exit-code".to_string(),
+        "--heads".to_string(),
+        url.to_string(),
+        format!("refs/heads/{ref_name}"),
+    ];
+    command
 }
 
 fn repository_access_stage(cfg: &SetupConfig) -> SetupStage {
@@ -169,43 +214,53 @@ fn repository_access_stage(cfg: &SetupConfig) -> SetupStage {
             commands: Vec::new(),
         };
     };
+    let probe_url = source.base_url();
     let (detail, commands) = match source.kind {
         SourceKind::File => ("file:// sources are not probed.".to_string(), Vec::new()),
-        SourceKind::GithubHttps => (
-            "Probes the repository with `git ls-remote`. When that fails, installs `gh` \
-             with Homebrew, signs in through the browser, registers `gh` as the git \
-             credential helper, and retries once."
-                .to_string(),
-            vec![
-                probe_command(&source.url),
-                SetupCommand::new("/opt/homebrew/bin/brew", &["install", "gh"]),
-                SetupCommand::new(
-                    GH_BIN,
-                    &[
-                        "auth",
-                        "login",
-                        "--hostname",
-                        "github.com",
-                        "--git-protocol",
-                        "https",
-                        "--web",
-                    ],
+        SourceKind::GithubHttps => {
+            let mise = cfg.mise_bin.display().to_string();
+            (
+                format!(
+                    "Probes the repository with `git ls-remote`. When that fails, runs pinned \
+                     `gh@{GH_VERSION}` through `mise --no-config --no-env --no-hooks exec` \
+                     in an empty directory, signs in through the browser, registers `gh` as \
+                     the git credential helper, and retries once."
                 ),
-                SetupCommand::new(GH_BIN, &["auth", "setup-git"]),
-                probe_command(&source.url),
-            ],
-        ),
+                vec![
+                    probe_command(probe_url),
+                    SetupCommand {
+                        env: Vec::new(),
+                        program: mise.clone(),
+                        args: gh_exec_args(&[
+                            "auth",
+                            "login",
+                            "--hostname",
+                            "github.com",
+                            "--git-protocol",
+                            "https",
+                            "--web",
+                        ]),
+                    },
+                    SetupCommand {
+                        env: Vec::new(),
+                        program: mise,
+                        args: gh_exec_args(&["auth", "setup-git", "--hostname", "github.com"]),
+                    },
+                    probe_command(probe_url),
+                ],
+            )
+        }
         SourceKind::GithubSsh | SourceKind::OtherSsh => (
             "Probes the repository with `git ls-remote`. When that fails, prints SSH key \
              instructions and stops."
                 .to_string(),
-            vec![probe_command(&source.url)],
+            vec![probe_command(probe_url)],
         ),
         SourceKind::OtherHttps => (
             "Probes the repository with `git ls-remote`. When that fails, prints how to \
              configure git credentials and stops."
                 .to_string(),
-            vec![probe_command(&source.url)],
+            vec![probe_command(probe_url)],
         ),
     };
     SetupStage {
@@ -216,19 +271,50 @@ fn repository_access_stage(cfg: &SetupConfig) -> SetupStage {
     }
 }
 
-fn adopt_stage(cfg: &SetupConfig, mise: &str) -> SetupStage {
-    let url = cfg
-        .source
-        .as_ref()
-        .map_or("<--config>".to_string(), |s| s.url.clone());
+/// `git clone` argv for a config source. The `?ref=` suffix is passed as
+/// `--branch` instead of the URL (GitHub ignores unknown query strings, other
+/// hosts may not).
+fn git_clone_args(url: &str, ref_name: Option<&str>, dir: &std::path::Path) -> Vec<String> {
+    let mut args = vec!["clone".to_string()];
+    if let Some(ref_name) = ref_name {
+        args.push("--branch".to_string());
+        args.push(ref_name.to_string());
+    }
+    args.push("--".to_string());
+    args.push(url.to_string());
+    args.push(dir.display().to_string());
+    args
+}
+
+fn adopt_stage(cfg: &SetupConfig) -> SetupStage {
+    let source = cfg.source.as_ref();
+    let url = source.map_or("<--config>", |source| source.base_url());
+    let ref_name = source.and_then(|source| source.ref_name.as_deref());
+    let mut commands = Vec::new();
+    if let Some(ref_name) = ref_name {
+        commands.push(branch_probe_command(url, ref_name));
+    }
+    commands.push(SetupCommand {
+        env: vec![
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            (
+                "GIT_SSH_COMMAND".to_string(),
+                "ssh -o BatchMode=yes -o ConnectTimeout=10".to_string(),
+            ),
+        ],
+        program: "/usr/bin/git".to_string(),
+        args: git_clone_args(url, ref_name, &cfg.config_dir),
+    });
     SetupStage {
         number: 5,
         title: "Adopt your configuration repository".to_string(),
-        detail: "Runs only when the config dir is missing or empty; otherwise validates \
-                 the worktree and, when --config is given, that it matches origin. \
-                 Uncommitted changes are allowed."
+        detail: "Runs only when the config dir is missing or empty; when ?ref= names a \
+                 branch, checks that branch exists first, then clones the repository with \
+                 git into the config dir, without running any bootstrap part, and validates \
+                 the worktree, origin, and requested branch. Uncommitted changes are allowed; \
+                 headers and min_console are enforced before stage 6 applies base modules."
             .to_string(),
-        commands: vec![SetupCommand::new(mise, &["bootstrap", "--adopt", &url])],
+        commands,
     }
 }
 
@@ -245,16 +331,15 @@ fn base_modules_stage(cfg: &SetupConfig, mise: &str) -> SetupStage {
         args.push("-E".to_string());
         args.push("<base_modules>".to_string());
     }
-    args.extend(
-        ["bootstrap", "--upgrade", "--update"]
-            .iter()
-            .map(|a| a.to_string()),
-    );
+    args.extend(["bootstrap".to_string(), "--upgrade".to_string()]);
     let commands = if cfg.base_modules.as_ref().is_some_and(|m| m.is_empty()) {
         Vec::new()
     } else {
         vec![SetupCommand {
-            env: Vec::new(),
+            env: vec![
+                ("MISE_CONFIG_DIR".to_string(), config_dir.to_string()),
+                ("MISE_CEILING_PATHS".to_string(), config_dir.to_string()),
+            ],
             program: mise.to_string(),
             args,
         }]
@@ -263,8 +348,9 @@ fn base_modules_stage(cfg: &SetupConfig, mise: &str) -> SetupStage {
         number: 6,
         title: "Base modules".to_string(),
         detail: format!(
-            "Applies the modules marked `base = true` with `mise bootstrap --upgrade \
-             --update` and MISE_CEILING_PATHS={config_dir}. Also enforces `min_console`."
+            "Applies the modules marked `base = true` with `mise bootstrap --upgrade`, \
+             MISE_CONFIG_DIR={config_dir}, and MISE_CEILING_PATHS={config_dir}. It does not \
+             pull or update the config checkout. Also enforces `min_console`."
         ),
         commands,
     }
@@ -312,16 +398,7 @@ pub fn setup_plan(cfg: &SetupConfig) -> Vec<SetupStage> {
                     ..SetupCommand::new("/bin/sh", &["<tmp>"])
                 },
                 SetupCommand::new("<staged-mise>", &["--version"]),
-                SetupCommand::new(
-                    mise.clone(),
-                    &[
-                        "self-update",
-                        "--yes",
-                        "--no-plugins",
-                        "--minimum-release-age",
-                        "0s",
-                    ],
-                ),
+                SetupCommand::new(mise.clone(), &["self-update", "--yes", "--no-plugins"]),
                 SetupCommand::new(mise.clone(), &["reshim", "--force"]),
                 SetupCommand {
                     env: vec![("HOMEBREW_NO_AUTOREMOVE".to_string(), "1".to_string())],
@@ -331,7 +408,7 @@ pub fn setup_plan(cfg: &SetupConfig) -> Vec<SetupStage> {
             ],
         },
         repository_access_stage(cfg),
-        adopt_stage(cfg, &mise),
+        adopt_stage(cfg),
         base_modules_stage(cfg, &mise),
     ]
 }
@@ -394,6 +471,41 @@ fn capture(program: &str, args: &[&str]) -> Result<String, String> {
         return Err(format!("{program} exited {}", out.status));
     }
     String::from_utf8(out.stdout).map_err(|e| format!("{program} output not UTF-8: {e}"))
+}
+
+/// A git command with every inherited `GIT_*` variable removed, so caller or
+/// project environment cannot inject config, URL rewrites, or credential
+/// helpers. Only the noninteractive settings below are added back.
+fn sanitized_git_command() -> std::process::Command {
+    git_command_with_env(std::env::vars_os())
+}
+
+fn git_command_with_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/git");
+    for (key, _) in vars {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command.env("GIT_TERMINAL_PROMPT", "0").env(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o ConnectTimeout=10",
+    );
+    command
+}
+
+fn git_capture(args: &[&str]) -> Result<String, String> {
+    let out = sanitized_git_command()
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn /usr/bin/git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("/usr/bin/git exited {}", out.status));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("/usr/bin/git output not UTF-8: {e}"))
 }
 
 fn brew_has_mise() -> Result<bool, String> {
@@ -490,8 +602,8 @@ fn execute_setup_plan(
         };
 
     // Stage 1: CLT, skipped when the tools already answer.
-    let clt_ready = capture("/usr/bin/xcode-select", &["-p"]).is_ok()
-        && capture("/usr/bin/git", &["--version"]).is_ok();
+    let clt_ready =
+        capture("/usr/bin/xcode-select", &["-p"]).is_ok() && git_capture(&["--version"]).is_ok();
     if !clt_ready {
         let _ = writeln!(out, "stage 1/{STAGE_COUNT}: {}", stage_title(stages, 1));
         let _ = std::process::Command::new("/usr/bin/xcode-select")
@@ -526,7 +638,7 @@ fn execute_setup_plan(
                 "Command Line Tools are not ready. Finish installation, then rerun.".to_string(),
             ));
         }
-        if capture("/usr/bin/git", &["--version"]).is_err() {
+        if git_capture(&["--version"]).is_err() {
             return Err((
                 1,
                 "Git is not ready. Finish Command Line Tools installation, then rerun.".to_string(),
@@ -555,7 +667,9 @@ fn execute_setup_plan(
         if prefix.trim() != BREW_PREFIX {
             return Err((2, "Homebrew prefix is not /opt/homebrew.".to_string()));
         }
-        let _ = shellenv;
+        if shellenv.trim().is_empty() {
+            return Err((2, "brew shellenv returned empty output.".to_string()));
+        }
         run("/opt/homebrew/bin/brew", &["update".to_string()], out).map_err(|_| {
             (
                 2,
@@ -563,6 +677,7 @@ fn execute_setup_plan(
             )
         })?;
         ensure_zprofile_brew_line().map_err(|m| (2, m))?;
+        ensure_zshenv_path_line().map_err(|m| (2, m))?;
     }
 
     // Stage 3: mise.
@@ -646,8 +761,6 @@ fn execute_setup_plan(
                 "self-update".to_string(),
                 "--yes".to_string(),
                 "--no-plugins".to_string(),
-                "--minimum-release-age".to_string(),
-                "0s".to_string(),
             ],
             out,
         )
@@ -704,40 +817,169 @@ fn execute_setup_plan(
     {
         let _ = writeln!(out, "stage 4/{STAGE_COUNT}: {}", stage_title(stages, 4));
         if let Some(source) = &source {
-            ensure_repository_access(source).map_err(|m| (4, m))?;
+            ensure_repository_access(source, &cfg.mise_bin.display().to_string())
+                .map_err(|m| (4, m))?;
         }
     }
 
     // Stage 5: adopt the config repository, or validate the checkout.
     {
         let _ = writeln!(out, "stage 5/{STAGE_COUNT}: {}", stage_title(stages, 5));
+        let abs_dir = absolute_config_path(dir).map_err(|m| (5, m))?;
+        reject_symlink_components(&abs_dir).map_err(|m| (5, m))?;
         if adopting {
             let source = cfg
                 .source
                 .as_ref()
                 .ok_or_else(|| (5, MISSING_CONFIG_MESSAGE.to_string()))?;
-            let work = std::env::temp_dir().join(format!("emc-adopt-{}", std::process::id()));
-            std::fs::create_dir_all(&work)
-                .map_err(|e| (5, format!("cannot create {work:?}: {e}")))?;
-            let mise = cfg.mise_bin.display().to_string();
-            let mut child = std::process::Command::new(&mise)
-                .arg("bootstrap")
-                .arg("--adopt")
-                .arg(&source.url)
-                .current_dir(&work)
-                .env(
-                    "MISE_CEILING_PATHS",
-                    format!("{}:{}", work.display(), dir.display()),
-                )
-                .spawn()
-                .map_err(|e| (5, format!("failed to spawn adopt: {e}")))?;
-            let status = child
-                .wait()
-                .map_err(|e| (5, format!("adopt wait failed: {e}")))?;
-            let _ = std::fs::remove_dir_all(&work);
-            if !status.success() {
-                return Err((5, format!("adoption failed: {status}")));
+            if dir.to_string_lossy().contains(':') {
+                return Err((
+                    5,
+                    format!(
+                        "Config path {} contains a colon; choose a path without colons.",
+                        dir.display()
+                    ),
+                ));
             }
+            if let Some(ref_name) = source.ref_name.as_deref()
+                && !probe_branch(source.base_url(), ref_name)
+            {
+                return Err((
+                    5,
+                    format!(
+                        "No branch named {ref_name} at {}; --config ?ref= accepts branch names only.",
+                        source.base_url()
+                    ),
+                ));
+            }
+            let parent = abs_dir.parent().ok_or_else(|| {
+                (
+                    5,
+                    format!("Config path {} has no parent directory.", dir.display()),
+                )
+            })?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| (5, format!("cannot create {}: {e}", parent.display())))?;
+            }
+            reject_symlink_components(&abs_dir).map_err(|m| (5, m))?;
+            let parent_canon = std::fs::canonicalize(parent)
+                .map_err(|e| (5, format!("cannot resolve {}: {e}", parent.display())))?;
+            let file_name = abs_dir.file_name().ok_or_else(|| {
+                (
+                    5,
+                    format!("Config path {} has no file name.", dir.display()),
+                )
+            })?;
+            let target = parent_canon.join(file_name);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} is a symlink; choose a real directory.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} is not a directory; choose a real directory.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    let mut entries = std::fs::read_dir(&target)
+                        .map_err(|e| (5, format!("cannot inspect {}: {e}", dir.display())))?;
+                    if entries.next().is_some() {
+                        return Err((
+                            5,
+                            format!(
+                                "Config path {} became non-empty during setup; move it aside and rerun.",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err((5, format!("cannot inspect {}: {e}", dir.display())));
+                }
+            }
+            let staging = tempfile::Builder::new()
+                .prefix(".emc-config-")
+                .tempdir_in(&parent_canon)
+                .map_err(|e| {
+                    (
+                        5,
+                        format!(
+                            "cannot create a temporary clone directory in {}: {e}",
+                            parent_canon.display()
+                        ),
+                    )
+                })?;
+            let mut command = sanitized_git_command();
+            command
+                .args(git_clone_args(
+                    source.base_url(),
+                    source.ref_name.as_deref(),
+                    staging.path(),
+                ))
+                .stdin(std::process::Stdio::null());
+            crate::backend::apply_child_path(&mut command);
+            let output = command
+                .output()
+                .map_err(|e| (5, format!("failed to spawn git clone: {e}")))?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr);
+                return Err((
+                    5,
+                    format!("adoption failed: {} ({})", output.status, detail.trim()),
+                ));
+            }
+            validate_config_checkout(staging.path()).map_err(|m| (5, m))?;
+            let origin = capture_git_origin(staging.path()).map_err(|m| (5, m))?;
+            check_clone_origin(source, &origin).map_err(|m| (5, m))?;
+            if let Some(expected) = source.ref_name.as_deref() {
+                let branch = checkout_branch(staging.path()).map_err(|m| (5, m))?;
+                if branch != expected {
+                    return Err((
+                        5,
+                        format!(
+                            "Config checkout is on branch {branch}; --config asks for {expected}. \
+                             Switch branches with Git first.",
+                        ),
+                    ));
+                }
+            }
+            if std::fs::symlink_metadata(staging.path())
+                .map(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+                .unwrap_or(true)
+            {
+                return Err((
+                    5,
+                    format!(
+                        "Temporary clone directory {} was replaced during setup; refusing to adopt.",
+                        staging.path().display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| (5, format!("cannot set config directory permissions: {e}")))?;
+            }
+            std::fs::rename(staging.path(), &target).map_err(|e| {
+                (
+                    5,
+                    format!("cannot move the cloned config into {}: {e}", dir.display()),
+                )
+            })?;
+            let _ = staging.keep();
         }
         validate_config_checkout(dir).map_err(|m| (5, m))?;
         if !adopting {
@@ -762,6 +1004,22 @@ fn execute_setup_plan(
                 ));
             }
         }
+        if let Some(expected) = cfg
+            .source
+            .as_ref()
+            .and_then(|source| source.ref_name.as_deref())
+        {
+            let branch = checkout_branch(dir).map_err(|m| (5, m))?;
+            if branch != expected {
+                return Err((
+                    5,
+                    format!(
+                        "Config checkout is on branch {branch}; --config asks for {expected}. \
+                         Switch branches with Git first.",
+                    ),
+                ));
+            }
+        }
     }
 
     // The headers are readable only now: enforce `min_console`, then read
@@ -781,11 +1039,15 @@ fn execute_setup_plan(
             for module in modules {
                 args.extend(["-E", module.as_str()]);
             }
-            args.extend(["bootstrap", "--upgrade", "--update"]);
-            let mut child = std::process::Command::new(&mise)
+            args.extend(["bootstrap", "--upgrade"]);
+            let mut command = std::process::Command::new(&mise);
+            command
                 .args(&args)
                 .current_dir(&cfg.config_dir)
-                .env("MISE_CEILING_PATHS", &cfg.config_dir)
+                .env("MISE_CONFIG_DIR", &cfg.config_dir)
+                .env("MISE_CEILING_PATHS", &cfg.config_dir);
+            crate::backend::apply_child_path(&mut command);
+            let mut child = command
                 .spawn()
                 .map_err(|e| (6, format!("failed to spawn base modules: {e}")))?;
             let status = child
@@ -891,15 +1153,103 @@ fn ensure_zprofile_brew_line() -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure `~/.zshenv` puts `~/.local/bin` and Homebrew on PATH before a
+/// shell starts, so `mise` and `brew` resolve in scripts and hooks even
+/// before shell activation runs.
+fn ensure_zshenv_path_line() -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
+    let zshenv = std::path::PathBuf::from(home).join(".zshenv");
+    let line = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH\"";
+    let current = std::fs::read_to_string(&zshenv).unwrap_or_default();
+    if current.lines().any(|l| l == line) {
+        return Ok(());
+    }
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&zshenv)
+        .map_err(|e| format!("cannot update {}: {e}", zshenv.display()))?;
+    writeln!(
+        file,
+        "\n# mise and Homebrew PATH (essential-mise setup)\n{line}"
+    )
+    .map_err(|e| format!("cannot update {}: {e}", zshenv.display()))?;
+    Ok(())
+}
+
+fn absolute_config_path(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if dir.is_absolute() {
+        Ok(dir.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .map_err(|e| format!("Cannot resolve the current directory: {e}"))
+    }
+}
+
+/// Refuse any existing path component that is a symlink, including the config
+/// directory itself.
+fn reject_symlink_components(path: &std::path::Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Config path {} contains a symlink component ({}); choose a real directory.",
+                    path.display(),
+                    ancestor.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+fn checkout_branch(dir: &std::path::Path) -> Result<String, String> {
+    git_capture(&[
+        "-C",
+        &dir.display().to_string(),
+        "rev-parse",
+        "--abbrev-ref",
+        "HEAD",
+    ])
+    .map(|branch| branch.trim().to_string())
+    .map_err(|e| format!("Cannot read the config checkout branch: {e}"))
+}
+
 /// Validate the adopted config checkout (`bootstrap.sh:111-123`).
 fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err(format!(
-            "Configuration directory was not created: {}",
-            dir.display()
-        ));
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "Config path {} is a symlink; choose a real directory.",
+                dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "Configuration directory was not created: {}",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Err(format!(
+                "Configuration directory was not created: {}",
+                dir.display()
+            ));
+        }
     }
-    let git = |args: &[&str]| capture("/usr/bin/git", args);
+    for name in ["miserc.local.toml", "miserc.toml"] {
+        crate::backend::validate_miserc_file(dir, name)?;
+    }
+    let git = |args: &[&str]| git_capture(args);
     let inside = git(&[
         "-C",
         &dir.display().to_string(),
@@ -927,7 +1277,11 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
         "--show-toplevel",
     ])
     .map_err(|_| "Cannot determine the configuration worktree root.".to_string())?;
-    if std::path::Path::new(top.trim()) != dir {
+    let top_canon = std::fs::canonicalize(top.trim())
+        .map_err(|e| format!("Cannot resolve the worktree root {}: {e}", top.trim()))?;
+    let dir_canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("Cannot resolve the config path {}: {e}", dir.display()))?;
+    if top_canon != dir_canon {
         return Err(format!(
             "Config path must be the actual worktree root, not {}",
             top.trim()
@@ -937,37 +1291,125 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
 }
 
 /// Read the config checkout's origin URL.
+fn check_clone_origin(source: &ConfigSource, origin: &str) -> Result<(), String> {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return Err("Cloned config has no origin remote; refusing to adopt.".to_string());
+    }
+    if !source.matches_origin(origin) {
+        return Err(format!(
+            "Cloned config origin ({origin}) does not match --config ({}); refusing to adopt.",
+            source.base_url()
+        ));
+    }
+    Ok(())
+}
+
 fn capture_git_origin(dir: &std::path::Path) -> Result<String, String> {
-    capture(
-        "/usr/bin/git",
-        &[
+    capture_git_origin_in(dir, None)
+}
+
+/// Read `remote.origin.url` from the local config without `insteadOf`
+/// expansion, optionally with a test `HOME`.
+fn capture_git_origin_in(
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut command = sanitized_git_command();
+    if let Some(home) = home {
+        command.env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let out = command
+        .args([
             "-C",
             &dir.display().to_string(),
-            "remote",
-            "get-url",
-            "origin",
-        ],
-    )
-    .map(|s| s.trim().to_string())
+            "config",
+            "--local",
+            "--get",
+            "remote.origin.url",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn /usr/bin/git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("/usr/bin/git exited {}", out.status));
+    }
+    String::from_utf8(out.stdout)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("/usr/bin/git output not UTF-8: {e}"))
+}
+
+/// Run a read-only git probe from an empty temporary directory without ever
+/// prompting for credentials, with a deadline so an unreachable SSH host
+/// cannot hang setup.
+fn run_git_probe(args: &[&str]) -> bool {
+    let Ok(work) = tempfile::Builder::new().prefix("emc-git-probe-").tempdir() else {
+        return false;
+    };
+    let mut command = sanitized_git_command();
+    command.args(args).current_dir(work.path());
+    if let Some(parent) = work.path().parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::backend::apply_child_path(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {}
+            Err(_) => {
+                terminate_process_group(&mut child);
+                return false;
+            }
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(30) {
+            terminate_process_group(&mut child);
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Probe a repository without ever prompting for credentials.
 fn probe_repository(url: &str) -> bool {
-    std::process::Command::new("/usr/bin/git")
-        .args(["ls-remote", url])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    run_git_probe(&["ls-remote", url])
+}
+
+/// Probe that a named branch exists without prompting for credentials.
+fn probe_branch(url: &str, ref_name: &str) -> bool {
+    let pattern = format!("refs/heads/{ref_name}");
+    run_git_probe(&["ls-remote", "--exit-code", "--heads", url, &pattern])
 }
 
 /// Run an interactive command with the terminal attached.
-fn run_attached(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = std::process::Command::new(program)
-        .args(args)
+fn run_attached(
+    program: &str,
+    args: &[String],
+    current_dir: Option<&std::path::Path>,
+    envs: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    crate::backend::apply_child_path(&mut command);
+    let status = command
         .status()
         .map_err(|e| format!("failed to spawn {program}: {e}"))?;
     if status.success() {
@@ -978,38 +1420,54 @@ fn run_attached(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 /// Stage 4: make sure `git` can reach the config repository.
-fn ensure_repository_access(source: &ConfigSource) -> Result<(), String> {
-    if source.kind == SourceKind::File || probe_repository(&source.url) {
+fn ensure_repository_access(source: &ConfigSource, mise: &str) -> Result<(), String> {
+    let probe_url = source.base_url();
+    if source.kind == SourceKind::File || probe_repository(probe_url) {
         return Ok(());
     }
     match source.kind {
         SourceKind::GithubHttps => {
-            if !is_executable(std::path::Path::new(GH_BIN)) {
-                run_attached("/opt/homebrew/bin/brew", &["install", "gh"])
-                    .map_err(|e| format!("Failed to install the GitHub CLI: {e}"))?;
-            }
-            run_attached(
-                GH_BIN,
-                &[
-                    "auth",
-                    "login",
-                    "--hostname",
-                    "github.com",
-                    "--git-protocol",
-                    "https",
-                    "--web",
-                ],
-            )
-            .map_err(|e| format!("GitHub sign-in failed: {e}"))?;
-            run_attached(GH_BIN, &["auth", "setup-git"])
-                .map_err(|e| format!("Failed to register gh as the git credential helper: {e}"))?;
-            if probe_repository(&source.url) {
+            let work = std::env::temp_dir().join(format!("emc-gh-{}", std::process::id()));
+            std::fs::create_dir_all(&work)
+                .map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+            let work_str = work.to_string_lossy().into_owned();
+            let outcome = (|| {
+                let envs = [
+                    ("MISE_CONFIG_DIR", work_str.as_str()),
+                    ("MISE_CEILING_PATHS", work_str.as_str()),
+                ];
+                run_attached(
+                    mise,
+                    &gh_exec_args(&[
+                        "auth",
+                        "login",
+                        "--hostname",
+                        "github.com",
+                        "--git-protocol",
+                        "https",
+                        "--web",
+                    ]),
+                    Some(&work),
+                    &envs,
+                )
+                .map_err(|e| format!("GitHub sign-in failed: {e}"))?;
+                run_attached(
+                    mise,
+                    &gh_exec_args(&["auth", "setup-git", "--hostname", "github.com"]),
+                    Some(&work),
+                    &envs,
+                )
+                .map_err(|e| format!("Failed to register gh as the git credential helper: {e}"))
+            })();
+            let _ = std::fs::remove_dir_all(&work);
+            outcome?;
+            if probe_repository(probe_url) {
                 Ok(())
             } else {
                 Err(format!(
                     "Cannot reach {} after signing in. Check the repository name and that your \
                      account can read it, then rerun this command.",
-                    source.url
+                    probe_url
                 ))
             }
         }
@@ -1074,15 +1532,13 @@ mod tests {
     #[test]
     fn github_https_access_stage_probes_then_falls_back_to_gh() {
         let plan = setup_plan(&cfg(Some("OWNER/REPO")));
-        let probe =
-            "GIT_TERMINAL_PROMPT=0 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git";
+        let probe = "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote https://github.com/OWNER/REPO.git";
         assert_eq!(
             commands(&plan[3]),
             [
                 probe,
-                "/opt/homebrew/bin/brew install gh",
-                "/opt/homebrew/bin/gh auth login --hostname github.com --git-protocol https --web",
-                "/opt/homebrew/bin/gh auth setup-git",
+                "/bin/mise --no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth login --hostname github.com --git-protocol https --web",
+                "/bin/mise --no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth setup-git --hostname github.com",
                 probe,
             ]
         );
@@ -1093,7 +1549,9 @@ mod tests {
         let plan = setup_plan(&cfg(Some("git@github.com:OWNER/REPO.git")));
         assert_eq!(
             commands(&plan[3]),
-            ["GIT_TERMINAL_PROMPT=0 /usr/bin/git ls-remote git@github.com:OWNER/REPO.git"]
+            [
+                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote git@github.com:OWNER/REPO.git"
+            ]
         );
     }
 
@@ -1108,11 +1566,29 @@ mod tests {
     }
 
     #[test]
+    fn ref_sources_probe_the_base_url_and_keep_the_ref_for_adoption() {
+        let plan = setup_plan(&cfg(Some("OWNER/REPO?ref=laptop")));
+        assert_eq!(
+            commands(&plan[3])[0],
+            "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote https://github.com/OWNER/REPO.git"
+        );
+        assert_eq!(
+            commands(&plan[4])[0],
+            "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote --exit-code --heads https://github.com/OWNER/REPO.git refs/heads/laptop"
+        );
+        assert!(commands(&plan[4])[1].contains(
+            "/usr/bin/git clone --branch laptop -- https://github.com/OWNER/REPO.git /cfg"
+        ));
+    }
+
+    #[test]
     fn adopt_stage_uses_the_normalized_source() {
         let plan = setup_plan(&cfg(Some("OWNER/REPO")));
         assert_eq!(
             commands(&plan[4]),
-            ["/bin/mise bootstrap --adopt https://github.com/OWNER/REPO.git"]
+            [
+                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git clone -- https://github.com/OWNER/REPO.git /cfg"
+            ]
         );
     }
 
@@ -1121,15 +1597,154 @@ mod tests {
         let mut c = cfg(None);
         assert_eq!(
             commands(&setup_plan(&c)[5]),
-            ["/bin/mise -E <base_modules> bootstrap --upgrade --update"]
+            [
+                "MISE_CONFIG_DIR=/cfg MISE_CEILING_PATHS=/cfg /bin/mise -E <base_modules> bootstrap --upgrade"
+            ]
         );
         c.base_modules = Some(vec!["foundation".into(), "extra".into()]);
         assert_eq!(
             commands(&setup_plan(&c)[5]),
-            ["/bin/mise -E foundation -E extra bootstrap --upgrade --update"]
+            [
+                "MISE_CONFIG_DIR=/cfg MISE_CEILING_PATHS=/cfg /bin/mise -E foundation -E extra bootstrap --upgrade"
+            ]
         );
         c.base_modules = Some(Vec::new());
         assert!(setup_plan(&c)[5].commands.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_components_and_miserc_symlinks_are_rejected() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp");
+        let root = base.join(format!("emc-setup-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let err = reject_symlink_components(&link.join("child")).expect_err("symlink path");
+        assert!(err.contains("symlink"), "{err}");
+        let config_dir = real.join("cfg");
+        std::fs::create_dir_all(&config_dir).expect("mkdir cfg");
+        let outside = real.join("outside.toml");
+        std::fs::write(&outside, "x").expect("write");
+        std::os::unix::fs::symlink(&outside, config_dir.join("miserc.local.toml"))
+            .expect("symlink miserc");
+        let err = validate_config_checkout(&config_dir).expect_err("symlink miserc");
+        assert!(err.contains("miserc.local.toml"), "{err}");
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitized_git_command_strips_inherited_git_variables() {
+        let vars = [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "url.file:///tmp/x.insteadOf"),
+            ("GIT_CONFIG_VALUE_0", "https://example.invalid/repo"),
+            ("GIT_DIR", "/tmp/x"),
+            ("GIT_CONFIG_GLOBAL", "/tmp/gitconfig"),
+            ("PATH", "/usr/bin"),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                std::ffi::OsString::from(key),
+                std::ffi::OsString::from(value),
+            )
+        });
+        let command = git_command_with_env(vars);
+        let envs: Vec<_> = command.get_envs().collect();
+        for key in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_DIR",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(name, value)| { *name == std::ffi::OsStr::new(key) && value.is_none() }),
+                "{key} must be removed: {envs:?}"
+            );
+        }
+        assert_eq!(
+            envs.iter()
+                .find(|(name, _)| *name == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"))
+                .and_then(|(_, value)| *value),
+            Some(std::ffi::OsStr::new("0"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_origin_check_ignores_instead_of_rewrites() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp");
+        let root = base.join(format!("emc-setup-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let home = root.join("home");
+        let clone = root.join("clone");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let run = |args: &[&str]| {
+            let out = sanitized_git_command()
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", &src.display().to_string()]);
+        run(&[
+            "-C",
+            &src.display().to_string(),
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[url \"file://{}\"]\n\tinsteadOf = https://example.invalid/repo\n",
+                src.display()
+            ),
+        )
+        .expect("write gitconfig");
+        let out = sanitized_git_command()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["clone", "-q", "https://example.invalid/repo"])
+            .arg(&clone)
+            .output()
+            .expect("git clone runs");
+        assert!(
+            out.status.success(),
+            "rewritten clone succeeds: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let origin = capture_git_origin_in(&clone, Some(&home))
+            .expect("stored origin reads without rewrite");
+        assert_eq!(origin, "https://example.invalid/repo");
+        let source = ConfigSource::parse("https://example.invalid/repo").expect("source");
+        assert!(check_clone_origin(&source, &origin).is_ok());
+        let mismatch = check_clone_origin(&source, "https://example.invalid/other")
+            .expect_err("mismatched origin is rejected");
+        assert!(mismatch.contains("does not match"), "{mismatch}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

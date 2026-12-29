@@ -31,7 +31,7 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn new(path: &str, line: usize, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: &str, line: usize, message: impl Into<String>) -> Self {
         Self {
             path: path.to_string(),
             line,
@@ -333,8 +333,12 @@ impl ModuleMeta {
     }
 }
 
+/// User-facing rule for module file names.
+pub const MODULE_NAME_RULE: &str = "module name must start with an ASCII letter or digit and contain only letters, digits, '_', '-', or '.'";
+
 /// Names of top-level `config.<name>.toml` files that count as modules:
-/// `config.toml` and `*.local.toml` are excluded. Sorted.
+/// `config.toml`, `*.local.toml`, and names outside the allowed charset are
+/// excluded. Sorted.
 pub fn module_names(config_dir: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let Ok(entries) = std::fs::read_dir(config_dir) else {
@@ -342,19 +346,50 @@ pub fn module_names(config_dir: &Path) -> BTreeSet<String> {
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.ends_with(".local.toml") {
-            continue;
-        }
-        if let Some(name) = file
-            .strip_prefix("config.")
-            .and_then(|rest| rest.strip_suffix(".toml"))
-            && !name.is_empty()
+        if let Some((name, valid)) = module_file_name(&file)
+            && valid
             && entry.path().is_file()
         {
-            names.insert(name.to_string());
+            names.insert(name);
         }
     }
     names
+}
+
+/// Top-level `config.<name>.toml` files whose names are outside the allowed
+/// charset, sorted. These are errors rather than silently ignored modules.
+pub fn invalid_module_files(config_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some((_, valid)) = module_file_name(&file)
+            && !valid
+            && entry.path().is_file()
+        {
+            files.push(file);
+        }
+    }
+    files.sort();
+    files
+}
+
+fn module_file_name(file: &str) -> Option<(String, bool)> {
+    if file.ends_with(".local.toml") {
+        return None;
+    }
+    let name = file.strip_prefix("config.")?.strip_suffix(".toml")?;
+    (!name.is_empty()).then(|| (name.to_string(), safe_module_name(name)))
+}
+
+/// Module names are used as mise environment names and saved into
+/// `miserc.local.toml`; accept only a conservative identifier shape.
+fn safe_module_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// File name of module `name`.
@@ -409,6 +444,9 @@ impl Manifest {
         let repo = read(config_dir, REPO_FILE).and_then(|text| RepoMeta::parse(REPO_FILE, &text));
         let repo = repo.map_err(|p| problems.push(p)).ok();
 
+        for file in invalid_module_files(config_dir) {
+            problems.push(Problem::new(&file, 0, MODULE_NAME_RULE));
+        }
         let mut base_modules = Vec::new();
         let mut modules: Vec<(Option<u32>, Module)> = Vec::new();
         for name in module_names(config_dir) {
@@ -779,6 +817,32 @@ mod tests {
         let manifest = Manifest::load(&dir).expect("valid");
         assert!(manifest.modules.is_empty() && manifest.base_modules.is_empty());
         assert_eq!(module_names(&dir), BTreeSet::new());
+    }
+
+    #[test]
+    fn unsafe_module_file_names_are_reported_not_silently_dropped() {
+        let dir = repo_with("unsafe", &[]);
+        for file in [
+            "config.$(id).toml",
+            "config.-leading.toml",
+            "config.a b.toml",
+        ] {
+            std::fs::write(dir.join(file), "#: description = \"bad\"\n").expect("write");
+        }
+        assert_eq!(module_names(&dir), BTreeSet::new());
+        assert_eq!(
+            invalid_module_files(&dir),
+            vec![
+                "config.$(id).toml".to_string(),
+                "config.-leading.toml".to_string(),
+                "config.a b.toml".to_string()
+            ]
+        );
+        let error = Manifest::load(&dir).expect_err("invalid names are a load error");
+        assert!(
+            error.problems.iter().any(|p| p.message == MODULE_NAME_RULE),
+            "{error}"
+        );
     }
 
     #[test]

@@ -94,7 +94,10 @@ pub enum Commands {
         #[arg(short = 'j', long = "jobs", value_name = "JOBS")]
         jobs: Option<u64>,
     },
-    /// Two-phase apply: base parts, then `packages apply <kept…>`.
+    /// Apply configuration and packages. Without PKG or `--manager`, runs one
+    /// `mise bootstrap` (all packages unless `--only`/`--skip` narrows the
+    /// parts, with upgrades unless disabled). With PKG or `--manager`, runs
+    /// the base parts and then `bootstrap packages apply` separately.
     Apply {
         /// Skip these parts in phase 1 (comma-separated).
         #[arg(long, value_delimiter = ',', conflicts_with = "only_parts")]
@@ -105,18 +108,30 @@ pub enum Commands {
         /// Only apply packages for this manager (phase-2 passthrough).
         #[arg(short = 'm', long = "manager", value_name = "M")]
         manager: Option<String>,
-        /// Kept packages as `manager:package`; empty skips phase 2.
+        /// Kept packages as `manager:package`. With none and no `--manager`,
+        /// the whole bootstrap runs in one call (all packages unless
+        /// `--only`/`--skip` narrows the parts); with packages or a manager,
+        /// the base parts and `bootstrap packages apply` run separately.
         #[arg(value_name = "PKG")]
         packages: Vec<String>,
-        /// Refresh package manager metadata first (default on).
-        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+        /// Refresh package manager metadata and update repositories (off unless passed).
+        #[arg(long, action = clap::ArgAction::SetTrue)]
         update: bool,
+        /// Do not refresh package manager metadata or repositories (default).
+        #[arg(long = "no-update", conflicts_with = "update")]
+        no_update: bool,
         /// Upgrade installed packages and tools as well (default on).
-        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+        #[arg(long, action = clap::ArgAction::SetTrue)]
         upgrade: bool,
+        /// Do not upgrade installed packages and tools.
+        #[arg(long = "no-upgrade", conflicts_with = "upgrade")]
+        no_upgrade: bool,
         /// Preview only; never spawns a child.
         #[arg(short = 'n', long = "dry-run")]
         dry_run: bool,
+        /// Ask mise to prompt for missing bootstrap secret inputs.
+        #[arg(long = "prompt-secrets")]
+        prompt_secrets: bool,
     },
     /// Show current state.
     Status {
@@ -204,18 +219,21 @@ pub enum TuiScreen {
 
 /// Resolve the config dir per L6: `--config-dir`, else `$MISE_CONFIG_DIR`,
 /// else `~/.config/mise`.
-pub fn resolve_config_dir(flag: Option<&Path>) -> PathBuf {
+pub fn resolve_config_dir(flag: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(dir) = flag {
-        return dir.to_path_buf();
+        return Ok(dir.to_path_buf());
     }
     if let Ok(dir) = std::env::var("MISE_CONFIG_DIR")
         && !dir.is_empty()
     {
-        return PathBuf::from(dir);
+        return Ok(PathBuf::from(dir));
     }
     let home = std::env::var("HOME")
-        .expect("HOME must be set when neither --config-dir nor MISE_CONFIG_DIR is set");
-    PathBuf::from(home).join(".config/mise")
+        .map_err(|_| "HOME is not set; pass --config-dir or set MISE_CONFIG_DIR".to_string())?;
+    if home.is_empty() {
+        return Err("HOME is empty; pass --config-dir or set MISE_CONFIG_DIR".to_string());
+    }
+    Ok(PathBuf::from(home).join(".config/mise"))
 }
 
 /// Flatten stock `-E` forms: repeated flags and comma-separated lists.
@@ -238,18 +256,15 @@ pub fn exec_hint(envs: &[String]) -> String {
     }
 }
 
-fn unimplemented(command: &str) -> u8 {
-    eprintln!("essential-mise-console: '{command}' lands in a later task (T3.4+); see --help");
-    EXIT_ERROR
-}
-
 /// Dispatch a parsed CLI against a backend, writing envelopes and logs to
 /// `out` and human notes to stderr. Returns the process exit code.
 pub fn run(backend: std::sync::Arc<dyn Backend>, cli: &Cli, out: &mut dyn std::io::Write) -> u8 {
     match &cli.command {
         None => run_tui(backend, cli, None, out),
-        Some(Commands::Modules { .. }) => unimplemented("modules"),
-        Some(Commands::Packages { .. }) => unimplemented("packages"),
+        Some(Commands::Modules { json, query }) => run_modules(cli, *json, query.as_deref(), out),
+        Some(Commands::Packages { manager, json }) => {
+            run_packages(&backend, cli, manager.as_deref(), *json, out)
+        }
         Some(Commands::Plan {
             json,
             detailed_exitcode,
@@ -261,8 +276,11 @@ pub fn run(backend: std::sync::Arc<dyn Backend>, cli: &Cli, out: &mut dyn std::i
             manager,
             packages,
             update,
+            no_update,
             upgrade,
+            no_upgrade,
             dry_run,
+            prompt_secrets,
         }) => run_apply(
             &backend,
             cli,
@@ -270,13 +288,14 @@ pub fn run(backend: std::sync::Arc<dyn Backend>, cli: &Cli, out: &mut dyn std::i
             only_parts,
             manager.as_deref(),
             packages,
-            *update,
-            *upgrade,
+            *update && !*no_update,
+            *upgrade || !*no_upgrade,
             *dry_run,
+            *prompt_secrets,
             out,
         ),
-        Some(Commands::Status { .. }) => unimplemented("status"),
-        Some(Commands::Verify { .. }) => unimplemented("verify"),
+        Some(Commands::Status { json, missing }) => run_status(&backend, cli, *json, *missing, out),
+        Some(Commands::Verify { json }) => run_verify(&backend, cli, *json, out),
         Some(Commands::Lint) => run_lint(cli, out),
         Some(Commands::Setup { dry_run, config }) => {
             let code = crate::setup::run_setup(cli, config.as_deref(), *dry_run, out);
@@ -351,7 +370,13 @@ fn accounts_arg(accounts: &Option<String>) -> Option<Vec<String>> {
 /// `lint`: one line per problem on stdout; exit 0 when the config repository
 /// is valid, 1 otherwise.
 fn run_lint(cli: &Cli, out: &mut dyn std::io::Write) -> u8 {
-    let config_dir = resolve_config_dir(cli.config_dir.as_deref());
+    let config_dir = match resolve_config_dir(cli.config_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("essential-mise-console: {error}");
+            return EXIT_ERROR;
+        }
+    };
     let problems = crate::lint::lint(&config_dir);
     for problem in &problems {
         let _ = writeln!(out, "{problem}");
@@ -361,6 +386,305 @@ fn run_lint(cli: &Cli, out: &mut dyn std::io::Write) -> u8 {
         EXIT_OK
     } else {
         EXIT_ERROR
+    }
+}
+
+fn run_modules(cli: &Cli, json: bool, query: Option<&str>, out: &mut dyn std::io::Write) -> u8 {
+    let config_dir = match resolve_config_dir(cli.config_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("essential-mise-console: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let manifest = match crate::metadata::Manifest::load(&config_dir) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("essential-mise-console: modules failed: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let needle = query.map(str::to_ascii_lowercase);
+    let modules: Vec<&crate::metadata::Module> = manifest
+        .modules
+        .iter()
+        .filter(|module| {
+            needle.as_ref().is_none_or(|needle| {
+                module.name.to_ascii_lowercase().contains(needle)
+                    || module.description.to_ascii_lowercase().contains(needle)
+            })
+        })
+        .collect();
+    if json {
+        let rows: Vec<serde_json::Value> = modules
+            .iter()
+            .map(|module| {
+                serde_json::json!({
+                    "name": module.name,
+                    "description": module.description,
+                })
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&rows).expect("modules serialize")
+        );
+    } else {
+        for module in &modules {
+            let _ = writeln!(out, "{}\t{}", module.name, module.description);
+        }
+    }
+    EXIT_OK
+}
+
+fn run_packages(
+    backend: &std::sync::Arc<dyn Backend>,
+    cli: &Cli,
+    manager: Option<&str>,
+    json: bool,
+    out: &mut dyn std::io::Write,
+) -> u8 {
+    let envs = resolve_envs(&cli.env);
+    let resolved = match backend.resolved_packages(&envs) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("essential-mise-console: packages failed: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    let config_dir = match resolve_config_dir(cli.config_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("essential-mise-console: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let origins = backend.origin_map(&config_dir).unwrap_or_default();
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for package in resolved {
+        if let Some(filter) = manager
+            && package.manager != filter
+        {
+            continue;
+        }
+        let mut declared_by: Vec<String> = origins
+            .iter()
+            .filter(|(id, _)| id.kind == package.manager && id.name == package.name)
+            .flat_map(|(_, envs)| envs.iter().cloned())
+            .collect();
+        if declared_by.is_empty() {
+            declared_by = origins
+                .iter()
+                .filter(|(id, _)| id.kind == "unknown" && id.name == package.name)
+                .flat_map(|(_, envs)| envs.iter().cloned())
+                .collect();
+        }
+        declared_by.sort();
+        declared_by.dedup();
+        if json {
+            rows.push(serde_json::json!({
+                "manager": package.manager,
+                "name": package.name,
+                "spec": package.spec(),
+                "state": package.state,
+                "absent": package.absent,
+                "requested_version": package.requested_version,
+                "installed_version": package.installed_version,
+                "display_name": package.display_name,
+                "declared_by": declared_by,
+            }));
+        } else {
+            let version = package
+                .installed_version
+                .as_deref()
+                .map(|v| format!(" ({v})"))
+                .unwrap_or_default();
+            let declared = if declared_by.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", declared_by.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "{} {}{} {}{}",
+                package.manager, package.name, version, package.state, declared
+            );
+        }
+    }
+    if json {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&rows).expect("packages serialize")
+        );
+    }
+    EXIT_OK
+}
+
+fn status_json(report: &crate::status::StatusReport) -> serde_json::Value {
+    let areas: Vec<serde_json::Value> = report
+        .areas
+        .iter()
+        .map(|area| {
+            let entries: Vec<serde_json::Value> = area
+                .entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "item": entry.item,
+                        "spec": entry.spec,
+                        "now": entry.now,
+                        "wanted": entry.wanted,
+                        "skipped": entry.skipped,
+                        "verdict": match entry.verdict {
+                            crate::status::Verdict::Satisfied => "satisfied",
+                            crate::status::Verdict::Differs => "differs",
+                            crate::status::Verdict::Unrecognized => "unrecognized",
+                        },
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "key": area.key.status_key(),
+                "label": area.key.label(),
+                "health": match area.health() {
+                    crate::status::Health::UpToDate => "up_to_date",
+                    crate::status::Health::NeedsChanges => "needs_changes",
+                    crate::status::Health::Unknown => "unknown",
+                    crate::status::Health::Skipped => "skipped",
+                },
+                "entries": entries,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "checked_at": report.checked_at,
+        "areas": areas,
+    })
+}
+
+fn run_status(
+    backend: &std::sync::Arc<dyn Backend>,
+    cli: &Cli,
+    json: bool,
+    missing: bool,
+    out: &mut dyn std::io::Write,
+) -> u8 {
+    let envs = resolve_envs(&cli.env);
+    let report = match backend.status(&envs) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("essential-mise-console: status failed: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    if json {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&status_json(&report)).expect("status serializes")
+        );
+    } else {
+        write_status_report(&report, out);
+    }
+    if missing && !report.needs_changes().is_empty() {
+        EXIT_ERROR
+    } else {
+        EXIT_OK
+    }
+}
+
+fn run_verify(
+    backend: &std::sync::Arc<dyn Backend>,
+    cli: &Cli,
+    json: bool,
+    out: &mut dyn std::io::Write,
+) -> u8 {
+    let envs = resolve_envs(&cli.env);
+    let report = match backend.status(&envs) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("essential-mise-console: verify failed: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    let plan = match backend.plan_report(&envs, None) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("essential-mise-console: verify failed: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    if json {
+        let resources: Vec<serde_json::Value> = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "kind": entry.kind,
+                    "name": entry.name,
+                    "current": entry.current,
+                    "desired": entry.desired,
+                    "action": entry.action.as_str(),
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "envs": envs,
+            "status": status_json(&report),
+            "plan": {"resources": resources},
+        });
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&doc).expect("verify serializes")
+        );
+    } else {
+        write_status_report(&report, out);
+        eprintln!(
+            "hint: run `{}` to check the login shell",
+            verify_hint(&envs)
+        );
+    }
+    let healthy = report.needs_changes().is_empty()
+        && report.areas.iter().all(|area| {
+            area.health() != crate::status::Health::NeedsChanges
+                && area.health() != crate::status::Health::Unknown
+        })
+        && !plan.entries.iter().any(|entry| entry.action.is_change());
+    if healthy { EXIT_OK } else { EXIT_PARTIAL }
+}
+
+fn write_status_report(report: &crate::status::StatusReport, out: &mut dyn std::io::Write) {
+    for area in &report.areas {
+        let health = match area.health() {
+            crate::status::Health::UpToDate => "ok",
+            crate::status::Health::NeedsChanges => "needs changes",
+            crate::status::Health::Unknown => "unknown",
+            crate::status::Health::Skipped => "skipped",
+        };
+        let _ = writeln!(
+            out,
+            "{}: {} ({} entries)",
+            area.key.label(),
+            health,
+            area.total()
+        );
+        for entry in area.changes() {
+            let _ = writeln!(out, "  {}: {} -> {}", entry.item, entry.now, entry.wanted);
+        }
+        for entry in area.unrecognized() {
+            let _ = writeln!(out, "  {}: could not check ({})", entry.item, entry.now);
+        }
+    }
+}
+
+fn verify_hint(envs: &[String]) -> String {
+    if envs.is_empty() {
+        "mise exec -- foundation doctor".to_string()
+    } else {
+        format!("mise -E {} exec -- foundation doctor", envs.join(","))
     }
 }
 
@@ -408,8 +732,14 @@ pub fn run_tui(
     screen: Option<TuiScreen>,
     out: &mut dyn std::io::Write,
 ) -> u8 {
-    let config_dir = resolve_config_dir(cli.config_dir.as_deref());
-    let mut app = match crate::app::App::new(backend.clone(), &config_dir) {
+    let config_dir = match resolve_config_dir(cli.config_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("essential-mise-console: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let mut app = match crate::app::App::new_with_envs(backend.clone(), &config_dir, &cli.env) {
         Ok(app) => app,
         Err(e) => {
             eprintln!("essential-mise-console: cannot start the console: {e}");
@@ -457,17 +787,19 @@ fn run_plan(
     out: &mut dyn std::io::Write,
 ) -> u8 {
     let envs = resolve_envs(&cli.env);
-    let entries = match backend.plan(&envs, jobs) {
-        Ok(entries) => entries,
+    let report = match backend.plan_report(&envs, jobs) {
+        Ok(report) => report,
         Err(e) => {
             eprintln!("essential-mise-console: plan failed: {e}");
             return EXIT_ERROR;
         }
     };
+    let entries = report.entries;
     let mut create = 0u64;
     let mut update = 0u64;
     let mut remove = 0u64;
     let mut unchanged = 0u64;
+    let mut run = 0u64;
     let mut unknown = 0u64;
     let mut resources = Vec::with_capacity(entries.len());
     for e in &entries {
@@ -476,26 +808,55 @@ fn run_plan(
             Action::Update => update += 1,
             Action::Remove => remove += 1,
             Action::Noop => unchanged += 1,
+            Action::Run => run += 1,
             Action::Unknown => unknown += 1,
         }
-        resources.push(serde_json::json!({
+        let mut resource = serde_json::json!({
             "kind": e.kind,
             "name": e.name,
             "current": e.current,
             "desired": e.desired,
             "action": e.action.as_str(),
-        }));
+        });
+        if let Some(origin) = &e.origin {
+            resource["origin"] = origin.clone();
+        }
+        if let Some(phase) = &e.phase {
+            resource["phase"] = phase.clone();
+        }
+        if let Some(hook_phase) = &e.hook_phase {
+            resource["hook_phase"] = serde_json::Value::String(hook_phase.clone());
+        }
+        if e.needs_sudo {
+            resource["needs_sudo"] = serde_json::Value::Bool(true);
+        }
+        if !e.depends_on.is_empty() {
+            resource["depends_on"] = serde_json::Value::Array(e.depends_on.clone());
+        }
+        if !e.order_after.is_empty() {
+            resource["order_after"] = serde_json::Value::Array(e.order_after.clone());
+        }
+        resources.push(resource);
     }
+    let summary = report.summary.unwrap_or(crate::backend::PlanSummary {
+        create,
+        update,
+        remove,
+        unchanged,
+        run,
+        unknown,
+    });
     if json {
         let doc = serde_json::json!({
             "envs": envs,
             "resources": resources,
             "summary": {
-                "create": create,
-                "update": update,
-                "remove": remove,
-                "unchanged": unchanged,
-                "unknown": unknown,
+                "create": summary.create,
+                "update": summary.update,
+                "remove": summary.remove,
+                "unchanged": summary.unchanged,
+                "run": summary.run,
+                "unknown": summary.unknown,
             },
         });
         if writeln!(
@@ -522,13 +883,18 @@ fn run_plan(
         }
     }
     eprintln!(
-        "plan: {} create, {} update, {} remove, {} unchanged, {} unknown",
-        create, update, remove, unchanged, unknown
+        "plan: {} create, {} update, {} remove, {} unchanged, {} run, {} unknown",
+        summary.create,
+        summary.update,
+        summary.remove,
+        summary.unchanged,
+        summary.run,
+        summary.unknown
     );
     if detailed_exitcode {
-        if unknown > 0 {
+        if summary.unknown > 0 || unknown > 0 {
             EXIT_ERROR
-        } else if create + update + remove > 0 {
+        } else if summary.create + summary.update + summary.remove > 0 {
             2
         } else {
             EXIT_OK
@@ -538,8 +904,9 @@ fn run_plan(
     }
 }
 
-/// `apply`: two-phase apply with exit mapping 0 ok / 1 failed / 3 partial
-/// (phase 1 ok, phase 2 failed). `--dry-run` previews and never spawns.
+/// `apply`: one full bootstrap or a split two-phase apply, with exit mapping
+/// 0 ok / 1 failed / 3 partial (phase 1 ok, phase 2 failed). `--dry-run`
+/// previews and never spawns.
 #[allow(clippy::too_many_arguments)]
 fn run_apply(
     backend: &std::sync::Arc<dyn Backend>,
@@ -551,11 +918,14 @@ fn run_apply(
     update: bool,
     upgrade: bool,
     dry_run: bool,
+    prompt_secrets: bool,
     out: &mut dyn std::io::Write,
 ) -> u8 {
     let envs = resolve_envs(&cli.env);
     let keep: Vec<String> = packages.to_vec();
-    if !dry_run && !cli.yes && !confirm(&envs, &keep) {
+    let full_bootstrap = keep.is_empty() && manager.is_none();
+    if !dry_run && !cli.yes && !confirm(&envs, &keep, full_bootstrap, manager, upgrade, skip, only)
+    {
         return EXIT_ERROR;
     }
     if !dry_run && let Err(e) = backend.authenticate() {
@@ -571,6 +941,9 @@ fn run_apply(
         run_base: true,
         update,
         upgrade,
+        full_bootstrap,
+        packages_all: false,
+        prompt_secrets,
         dry_run,
     };
     let (tx, rx) = termrock::runtime::external_channel();
@@ -627,14 +1000,88 @@ fn checkpoint_after_success(lines: &[String], out: &mut dyn std::io::Write) -> u
     decision.code
 }
 
+/// The confirmation line for a mutating apply, naming what the apply will do.
+fn confirm_prompt(
+    envs: &[String],
+    keep: &[String],
+    full_bootstrap: bool,
+    manager: Option<&str>,
+    upgrade: bool,
+    skip_parts: &[String],
+    only_parts: &[String],
+) -> String {
+    let upgrade_note = if upgrade {
+        ", upgrading installed packages"
+    } else {
+        ""
+    };
+    let mode = if full_bootstrap {
+        let filters = if !only_parts.is_empty() {
+            format!(" --only {}", only_parts.join(","))
+        } else if !skip_parts.is_empty() {
+            format!(" --skip {}", skip_parts.join(","))
+        } else {
+            String::new()
+        };
+        let packages = if !only_parts.is_empty() {
+            if only_parts.iter().any(|part| part == "packages") {
+                "all packages included"
+            } else {
+                "packages not included"
+            }
+        } else if skip_parts.iter().any(|part| part == "packages") {
+            "packages skipped"
+        } else {
+            "all packages"
+        };
+        format!("one mise bootstrap{filters}: {packages}{upgrade_note}")
+    } else {
+        let phase1 = if !only_parts.is_empty() {
+            format!("parts {}", only_parts.join(","))
+        } else if !skip_parts.is_empty() {
+            format!("base parts skipping {}", skip_parts.join(","))
+        } else {
+            "base parts".to_string()
+        };
+        let packages = if let Some(manager) = manager {
+            format!("packages for manager {manager}, {} kept", keep.len())
+        } else if keep.is_empty() {
+            "no package phase".to_string()
+        } else {
+            format!(
+                "{} package{} kept",
+                keep.len(),
+                if keep.len() == 1 { "" } else { "s" }
+            )
+        };
+        format!("{phase1}, then {packages}{upgrade_note}")
+    };
+    format!("Apply to [{}] ({mode})? [y/N] ", envs.join(","))
+}
+
 /// Confirm a mutating apply on stderr/stdin. Anything but `y`/`yes` aborts.
-fn confirm(envs: &[String], keep: &[String]) -> bool {
+fn confirm(
+    envs: &[String],
+    keep: &[String],
+    full_bootstrap: bool,
+    manager: Option<&str>,
+    upgrade: bool,
+    skip_parts: &[String],
+    only_parts: &[String],
+) -> bool {
     use std::io::Write as _;
     let _ = write!(
         std::io::stderr(),
-        "Apply to [{}] ({} packages kept)? [y/N] ",
-        envs.join(","),
-        keep.len()
+        "{}",
+        confirm_prompt(
+            envs,
+            keep,
+            full_bootstrap,
+            manager,
+            upgrade,
+            skip_parts,
+            only_parts
+        )
     );
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -647,6 +1094,38 @@ fn confirm(envs: &[String], keep: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_prompt_names_the_actual_apply_scope() {
+        let envs = vec!["terminal".to_string()];
+        let full = confirm_prompt(&envs, &[], true, None, true, &[], &[]);
+        assert!(full.contains("one mise bootstrap"), "{full}");
+        assert!(full.contains("all packages"), "{full}");
+        assert!(full.contains("upgrading"), "{full}");
+        let skip = confirm_prompt(&envs, &[], true, None, true, &["packages".to_string()], &[]);
+        assert!(skip.contains("--skip packages"), "{skip}");
+        assert!(skip.contains("packages skipped"), "{skip}");
+        assert!(!skip.contains("all packages"), "{skip}");
+        let only = confirm_prompt(&envs, &[], true, None, true, &[], &["files".to_string()]);
+        assert!(only.contains("--only files"), "{only}");
+        assert!(only.contains("packages not included"), "{only}");
+        let split = confirm_prompt(&envs, &["brew:jq".to_string()], false, None, true, &[], &[]);
+        assert!(split.contains("1 package kept"), "{split}");
+        assert!(!split.contains("one mise bootstrap"), "{split}");
+        let manager = confirm_prompt(&envs, &[], false, Some("brew"), false, &[], &[]);
+        assert!(manager.contains("manager brew"), "{manager}");
+        assert!(!manager.contains("upgrading"), "{manager}");
+        let split_skip = confirm_prompt(
+            &envs,
+            &["brew:jq".to_string()],
+            false,
+            None,
+            false,
+            &["files".to_string()],
+            &[],
+        );
+        assert!(split_skip.contains("skipping files"), "{split_skip}");
+    }
 
     #[test]
     fn resolve_envs_splits_commas_and_repeats() {

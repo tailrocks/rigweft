@@ -5,18 +5,17 @@
 //! shell owns focus, hit registration, pointer routing, cursor placement, and
 //! clipboard output; each screen owner retains its stateful widgets.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backend::{ApplyRequest, Backend, BackendError, ResId};
+use crate::backend::{ApplyRequest, Backend, BackendError};
 use crate::check::{self, CheckHandle};
 use crate::screens::apply::{ApplyAction, ApplyOwner, ApplyScreen};
 use crate::screens::checkpoint::{CheckpointAction, CheckpointOwner, CheckpointScreen};
 use crate::screens::modules::{ModuleAction, ModuleInfo, ModulesOwner, ModulesState};
 use crate::screens::packages::{
-    DEFAULT_ARM_DELAY, PackageAction, PackagesOwner, PackagesState, package_rows,
+    DEFAULT_ARM_DELAY, PackageAction, PackagesOwner, PackagesState, package_rows_from_resolved,
 };
 use crate::screens::result::{ResultAction, ResultOwner, ResultScreen};
 use ratatui::buffer::Buffer;
@@ -115,12 +114,123 @@ pub struct App {
     tick: u64,
     exit_code: Option<u8>,
     last_error: Option<String>,
+    save_note: Option<String>,
     theme: Theme,
 }
 
+#[derive(Default, serde::Deserialize)]
+struct Miserc {
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    env_sets: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Read `miserc.local.toml` then `miserc.toml` in precedence order.
+fn read_miserc(config_dir: &Path) -> Result<Vec<Miserc>, BackendError> {
+    let mut docs = Vec::new();
+    for name in ["miserc.local.toml", "miserc.toml"] {
+        crate::backend::validate_miserc_file(config_dir, name).map_err(BackendError::Parse)?;
+        let path = config_dir.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let doc: Miserc = toml::from_str(&text)
+            .map_err(|e| BackendError::Parse(format!("{}: {e}", path.display())))?;
+        docs.push(doc);
+    }
+    Ok(docs)
+}
+
+/// Expand named environment sets from the miserc files by one level, matching
+/// mise: a set cannot contain another set, and duplicates keep their first
+/// position.
+fn expand_env_sets(
+    list: &[String],
+    sets: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for name in list {
+        if let Some(members) = sets.get(name) {
+            for member in members {
+                if !expanded.contains(member) {
+                    expanded.push(member.clone());
+                }
+            }
+        } else if !expanded.contains(name) {
+            expanded.push(name.clone());
+        }
+    }
+    expanded
+}
+
+/// Selection source precedence: `-E` flags, `MISE_ENV`, then
+/// `miserc.local.toml` (or `miserc.toml`); no source selects every module.
+fn initial_selection(
+    config_dir: &Path,
+    requested_envs: &[String],
+    envs: &[ModuleInfo],
+) -> Result<Vec<String>, BackendError> {
+    select_modules(
+        config_dir,
+        requested_envs,
+        std::env::var("MISE_ENV").ok().as_deref(),
+        envs,
+    )
+}
+
+fn select_modules(
+    config_dir: &Path,
+    requested_envs: &[String],
+    mise_env: Option<&str>,
+    envs: &[ModuleInfo],
+) -> Result<Vec<String>, BackendError> {
+    let docs = read_miserc(config_dir)?;
+    let requested = crate::cli::resolve_envs(requested_envs);
+    let source: Option<Vec<String>> = if !requested.is_empty() {
+        Some(requested)
+    } else if let Some(value) = mise_env.filter(|value| !value.trim().is_empty()) {
+        Some(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    } else {
+        docs.iter().find_map(|doc| doc.env.clone())
+    };
+    let mut sets = std::collections::BTreeMap::new();
+    for doc in &docs {
+        for (name, members) in &doc.env_sets {
+            sets.entry(name.clone()).or_insert_with(|| members.clone());
+        }
+    }
+    Ok(match source {
+        Some(list) => {
+            let expanded = expand_env_sets(&list, &sets);
+            envs.iter()
+                .filter(|module| expanded.iter().any(|name| name == &module.name))
+                .map(|module| module.name.clone())
+                .collect()
+        }
+        None => envs.iter().map(|module| module.name.clone()).collect(),
+    })
+}
+
 impl App {
-    /// Start a new run with every module in the config catalogue selected.
+    /// Start a new run using the config's saved module selection.
     pub fn new(backend: Arc<dyn Backend>, config_dir: &Path) -> Result<Self, BackendError> {
+        Self::new_with_envs(backend, config_dir, &[])
+    }
+
+    /// Start a new run; CLI `-E` flags override the saved module selection.
+    pub fn new_with_envs(
+        backend: Arc<dyn Backend>,
+        config_dir: &Path,
+        requested_envs: &[String],
+    ) -> Result<Self, BackendError> {
         let manifest = crate::metadata::Manifest::load(config_dir)
             .map_err(|e| BackendError::Parse(e.to_string()))?;
         let envs: Vec<ModuleInfo> = manifest
@@ -131,7 +241,7 @@ impl App {
                 description: m.description,
             })
             .collect();
-        let selected: Vec<_> = envs.iter().map(|module| module.name.clone()).collect();
+        let selected = initial_selection(config_dir, requested_envs, &envs)?;
         let shell = Shell::new();
         let clipboard_hook = shell.clipboard().install();
         let mut app = Self {
@@ -162,6 +272,7 @@ impl App {
             tick: 0,
             exit_code: None,
             last_error: None,
+            save_note: None,
             theme: theme_for_env(),
         };
         app.refresh_module_facts();
@@ -222,6 +333,11 @@ impl App {
     /// Last backend error (shown in the chrome status line).
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    /// Result note of the last step-1 save action.
+    pub fn save_note(&self) -> Option<&str> {
+        self.save_note.as_deref()
     }
 
     /// Route a key to the active screen, performing transitions.
@@ -317,7 +433,33 @@ impl App {
                 self.shell.quit = true;
                 Outcome::Changed
             }
-            ModuleAction::None => out,
+            ModuleAction::Save => {
+                let selected = match &self.screen {
+                    Screen::Modules(owner) => owner.state.selected_envs(),
+                    _ => Vec::new(),
+                };
+                let note = match self.backend.save_envs(&selected) {
+                    Ok(message) if message.is_empty() => {
+                        "Saved selection to miserc.local.toml".to_string()
+                    }
+                    Ok(message) => message,
+                    Err(error) => format!("Could not save selection: {error}"),
+                };
+                self.save_note = Some(note.clone());
+                if let Screen::Modules(owner) = &mut self.screen {
+                    owner.set_save_note(Some(note));
+                }
+                Outcome::Changed
+            }
+            ModuleAction::None => {
+                if out == Outcome::Changed {
+                    self.save_note = None;
+                    if let Screen::Modules(owner) = &mut self.screen {
+                        owner.set_save_note(None);
+                    }
+                }
+                out
+            }
         })
     }
 
@@ -557,10 +699,14 @@ impl App {
     }
 
     fn open_package_review(&mut self, recovery: Option<PackageRecovery>) {
-        let selected = &self.selected;
-        match self.backend.origin_map(&self.config_dir) {
-            Ok(origins) => {
-                let mut rows = package_rows(selected, &Self::filter_origins(&origins, selected));
+        let selected = self.selected.clone();
+        let origins = self
+            .backend
+            .origin_map(&self.config_dir)
+            .unwrap_or_default();
+        match self.backend.resolved_packages(&selected) {
+            Ok(resolved) => {
+                let mut rows = package_rows_from_resolved(&selected, &resolved, &origins);
                 if let Some(recovery) = &recovery {
                     rows.retain(|row| {
                         let spec = row.spec();
@@ -578,38 +724,39 @@ impl App {
                 self.start_check(Vec::new());
             }
             Err(e) => {
-                self.last_error = Some(format!("origin_map failed: {e}"));
+                let note = format!("Could not check packages: {e}");
+                self.last_error = Some(note.clone());
+                match &mut self.screen {
+                    Screen::Modules(owner) => owner.set_save_note(Some(note)),
+                    Screen::Apply(owner) => owner.state.show_error(note),
+                    _ => {}
+                }
             }
         }
     }
 
-    fn filter_origins(
-        origins: &HashMap<ResId, Vec<String>>,
-        selected: &[String],
-    ) -> HashMap<ResId, Vec<String>> {
-        origins
-            .iter()
-            .filter(|(_, decl)| decl.iter().any(|e| selected.contains(e)))
-            .map(|(id, decl)| {
-                (
-                    ResId {
-                        kind: id.kind.clone(),
-                        name: id.name.clone(),
-                    },
-                    decl.iter()
-                        .filter(|e| selected.contains(e))
-                        .cloned()
-                        .collect(),
-                )
-            })
-            .collect()
-    }
-
     fn enter_apply(&mut self) {
-        let (keep, skipped) = match &self.screen {
-            Screen::Packages(owner) => (owner.state.install_specs(), owner.state.skipped_specs()),
+        let (keep, skipped, packages_all) = match &self.screen {
+            Screen::Packages(owner) => (
+                owner.state.install_specs(),
+                owner.state.skipped_specs(),
+                owner.state.has_kept_removal(),
+            ),
             _ => return,
         };
+        if packages_all && !skipped.is_empty() {
+            if let Screen::Packages(owner) = &mut self.screen {
+                owner.state.set_apply_conflict(Some(
+                    "Cannot skip packages while removing one: mise removes packages with a \
+                     whole-list apply. Unskip every package or skip the removal."
+                        .to_string(),
+                ));
+            }
+            return;
+        }
+        if let Screen::Packages(owner) = &mut self.screen {
+            owner.state.set_apply_conflict(None);
+        }
         if self.package_recovery.is_some() && self.reapplying {
             self.skipped.extend(skipped);
         } else {
@@ -621,12 +768,15 @@ impl App {
                 self.leave_apply();
                 return;
             }
-            self.prepare_apply(ApplyRequest {
-                keep,
-                ..recovery.request
-            });
+            let mut request = recovery.request;
+            request.keep = keep;
+            request.run_base = false;
+            request.full_bootstrap = false;
+            request.packages_all = packages_all;
+            self.prepare_apply(request);
             return;
         }
+        let full_bootstrap = self.skipped.is_empty();
         let req = ApplyRequest {
             envs: self.selected.clone(),
             keep,
@@ -634,8 +784,13 @@ impl App {
             skip_parts: Vec::new(),
             only_parts: Vec::new(),
             run_base: true,
-            update: true,
+            update: false,
             upgrade: true,
+            full_bootstrap,
+            // Keep removal intent for a retry after a full-bootstrap package
+            // failure; phase 2/3 ignore it while full_bootstrap is true.
+            packages_all,
+            prompt_secrets: false,
             dry_run: false,
         };
         self.prepare_apply(req);

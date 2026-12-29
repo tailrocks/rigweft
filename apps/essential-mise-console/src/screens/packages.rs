@@ -22,7 +22,7 @@ use termrock::ui::ctx::RenderCtx;
 
 use super::chrome::render_step_header;
 use super::paint::{self, Marks, Row, bold, footer, framed, primary_line, put, seg};
-use crate::backend::ResId;
+use crate::backend::{ResId, ResolvedPackage};
 use crate::status::{AreaKey, StatusReport, Verdict};
 
 /// How long a freshly opened Review ignores Enter.
@@ -37,6 +37,8 @@ pub struct PackageRow {
     pub name: String,
     /// Declaring envs, in selection order.
     pub declared_by: Vec<String>,
+    /// Whether the declaration asks mise to remove the package (`state = "absent"`).
+    pub absent: bool,
 }
 
 impl PackageRow {
@@ -47,8 +49,50 @@ impl PackageRow {
 
     /// Display group: the first declaring env.
     pub fn group(&self) -> &str {
-        self.declared_by.first().map(String::as_str).unwrap_or("")
+        self.declared_by
+            .first()
+            .map(String::as_str)
+            .unwrap_or("base config")
     }
+}
+
+/// Build the package checklist from mise-resolved rows. `origin_map` is only
+/// used to attribute a row to the module that declares it; selection,
+/// selectors, unprefixed keys and skipping already happened in mise.
+pub fn package_rows_from_resolved(
+    selected_envs: &[String],
+    resolved: &[ResolvedPackage],
+    origins: &HashMap<ResId, Vec<String>>,
+) -> Vec<PackageRow> {
+    let mut rows = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for package in resolved {
+        if package.state == "skipped" || package.manager == "unprefixed" {
+            continue;
+        }
+        let key = (package.manager.clone(), package.name.clone());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut declared_by: Vec<String> = Vec::new();
+        for env in selected_envs {
+            let declared = origins.iter().any(|(id, envs)| {
+                envs.contains(env)
+                    && ((id.kind == package.manager && id.name == package.name)
+                        || (id.kind == "unknown" && id.name == package.name))
+            });
+            if declared && !declared_by.contains(env) {
+                declared_by.push(env.clone());
+            }
+        }
+        rows.push(PackageRow {
+            manager: package.manager.clone(),
+            name: package.name.clone(),
+            declared_by,
+            absent: package.absent,
+        });
+    }
+    rows
 }
 
 /// Build deduped rows for the selected envs (in order) from an origin map.
@@ -73,6 +117,7 @@ pub fn package_rows(
                     manager: key.0,
                     name: key.1,
                     declared_by: origins.get(id).cloned().unwrap_or_default(),
+                    absent: false,
                 });
             }
         }
@@ -114,6 +159,7 @@ pub struct PackagesState {
     modules: usize,
     checking: bool,
     error: Option<String>,
+    conflict: Option<String>,
     settings_groups: usize,
     show_installed: bool,
     recovering: bool,
@@ -124,7 +170,7 @@ pub struct PackagesState {
 
 impl PackagesState {
     /// A review of `rows` for `modules` selected modules; the check is
-    /// running until [`apply_check`](Self::apply_check) is called.
+    /// running until `apply_check` is called.
     pub fn new(rows: Vec<PackageRow>, modules: usize) -> Self {
         let len = rows.len();
         Self {
@@ -134,6 +180,7 @@ impl PackagesState {
             modules,
             checking: true,
             error: None,
+            conflict: None,
             settings_groups: 0,
             show_installed: false,
             recovering: false,
@@ -148,6 +195,12 @@ impl PackagesState {
     pub fn with_arm_delay(mut self, delay: Duration) -> Self {
         self.arm_delay = delay;
         self
+    }
+
+    /// Show why the current Skip choices conflict with a kept removal, or
+    /// clear the note after the choices change.
+    pub fn set_apply_conflict(&mut self, reason: Option<String>) {
+        self.conflict = reason;
     }
 
     pub(crate) fn resume_packages(&mut self, skipped: &[String]) {
@@ -219,6 +272,18 @@ impl PackagesState {
             .collect()
     }
 
+    /// Whether any pending row asks for removal rather than installation.
+    fn has_removal(&self) -> bool {
+        self.changing().into_iter().any(|i| self.rows[i].absent)
+    }
+
+    /// Whether any kept row that still changes asks for removal.
+    pub fn has_kept_removal(&self) -> bool {
+        self.changing()
+            .into_iter()
+            .any(|i| self.install[i] && self.rows[i].absent)
+    }
+
     /// Packages that will be installed: `manager:name`, in row order.
     pub fn install_specs(&self) -> Vec<String> {
         self.changing()
@@ -275,11 +340,16 @@ impl PackagesState {
             self.changing().len()
         };
         let mut line = format!(
-            "{modules} · {to_install} {} to install",
+            "{modules} · {to_install} {} {}",
             if to_install == 1 {
                 "package"
             } else {
                 "packages"
+            },
+            if self.has_removal() {
+                "to install or remove"
+            } else {
+                "to install"
             }
         );
         if self.error.is_none() {
@@ -301,6 +371,9 @@ impl PackagesState {
             lines.push(format!(
                 "Could not check this Mac ({reason}); every package is listed."
             ));
+        }
+        if let Some(reason) = &self.conflict {
+            lines.push(reason.clone());
         }
         if !self.recovering {
             lines.push(
@@ -377,12 +450,14 @@ impl PackagesState {
                 && self.states[i] != RowState::Installed
             {
                 self.install[i] = !self.install[i];
+                self.conflict = None;
             }
         } else if key.is_char('a') || key.is_char('n') {
             let on = key.is_char('a');
             for i in self.changing() {
                 self.install[i] = on;
             }
+            self.conflict = None;
         } else if key.is_char('h') && self.installed_count() > 0 {
             self.show_installed = !self.show_installed;
             self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
@@ -402,12 +477,20 @@ impl PackagesState {
                 let (check, note, tone) = match self.states[i] {
                     RowState::Installed => (
                         format!("{} ", marks.ok),
-                        "already installed".to_string(),
+                        if row.absent {
+                            "already removed".to_string()
+                        } else {
+                            "already installed".to_string()
+                        },
                         Tone::Muted,
                     ),
                     _ if self.install[i] => (
                         "[x]".to_string(),
-                        format!("from {}", row.group()),
+                        if row.absent {
+                            format!("remove from {}", row.group())
+                        } else {
+                            format!("from {}", row.group())
+                        },
                         Tone::Normal,
                     ),
                     _ => (
@@ -538,14 +621,24 @@ impl PackagesOwner {
         let list_bottom = area.bottom().saturating_sub(2);
         if !self.state.is_checking() && list_bottom > list_top + 1 {
             let changing = self.state.changing().len();
+            let removal = self.state.has_removal();
             let title = if changing == 0 {
-                "No packages to install".to_string()
+                "No packages to change".to_string()
+            } else if removal {
+                format!("Packages to change ({changing})")
             } else {
                 format!("Packages to install ({changing})")
             };
             let mut head = vec![bold(format!(" {title}"), Tone::Normal)];
             if changing > 0 {
-                head.push(seg("   Space: Install / Skip this time", Tone::Muted));
+                head.push(seg(
+                    if removal {
+                        "   Space: Apply / Skip this time"
+                    } else {
+                        "   Space: Install / Skip this time"
+                    },
+                    Tone::Muted,
+                ));
             }
             put(buf, area.x, list_top, area.width, &head, &theme, bg);
             let rows = self.state.list_rows(&marks, width as usize);
@@ -669,6 +762,50 @@ mod tests {
         let mut state = PackagesState::new(rows, 2).with_arm_delay(Duration::ZERO);
         state.apply_check(Ok(StatusReport::parse(STATUS, "t").unwrap()));
         state
+    }
+
+    #[test]
+    fn absent_packages_stay_visible_and_count_as_removals() {
+        let resolved = vec![
+            ResolvedPackage {
+                manager: "brew".to_string(),
+                name: "jq".to_string(),
+                state: "missing".to_string(),
+                absent: false,
+                requested_version: None,
+                installed_version: None,
+                display_name: None,
+            },
+            ResolvedPackage {
+                manager: "brew".to_string(),
+                name: "old".to_string(),
+                state: "unexpectedly_installed".to_string(),
+                absent: true,
+                requested_version: None,
+                installed_version: Some("1.0".to_string()),
+                display_name: None,
+            },
+        ];
+        let rows = package_rows_from_resolved(&["alpha".to_string()], &resolved, &HashMap::new());
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.absent && row.spec() == "brew:old")
+        );
+        let mut state = PackagesState::new(rows, 1).with_arm_delay(Duration::ZERO);
+        state.apply_check(Ok(StatusReport::parse(
+            r#"{"packages":{"brew":{"available":true,"packages":[
+              {"package":"jq","desired_state":"present","state":"missing"},
+              {"package":"old","desired_state":"absent","state":"unexpectedly_installed"}]}}}"#,
+            "t",
+        )
+        .unwrap()));
+        let summary = state.summary().join("\n");
+        assert!(
+            summary.contains("2 packages to install or remove"),
+            "{summary}"
+        );
+        assert_eq!(state.install_specs(), vec!["brew:jq", "brew:old"]);
     }
 
     #[test]

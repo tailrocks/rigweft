@@ -29,7 +29,3 @@ The functional tests drive the real binary over `MockBackend` (`EMC_MOCK=1`; swi
 - Preserve a clean Tart baseline before application installation. Create fresh working VMs from that baseline for independent clean-install tests. Never overwrite or delete an existing VM or baseline without identifying it and preserving user data. Never exceed Tart's two-running-VM limit; stop one test VM before starting another.
 - Use Tart as the only VM manager and guest-side Cua Driver for desktop automation and MCP over SSH. Do not install testvm, Cua Lume, Cua Spaces, or another overlapping VM manager. Never fall back to host execution or host screenshots.
 - Record the guest version/build, VM and baseline names, resources, workflows, screenshots, accessibility interactions, logs, failures, and fixes. Compilation and dry runs alone do not establish runtime verification.
-
-## Known issues
-
-- **First interactive zsh in a fresh guest prints `command not found: mise`.** Seen after a fresh VM `stage0` run. The shell activation blocks that `setup` writes run before `~/.local/bin` is on `PATH`. The next shell, or `export PATH="$HOME/.local/bin:$PATH"`, works. Not fixed yet; do not work around it in a scenario by hiding the message.
