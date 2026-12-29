@@ -3,7 +3,7 @@
 //! shell) and from the apply log (relaunch hints, skipped plugin hooks); the
 //! text and the copyable command are derived here, once.
 
-use crate::status::{Note, StatusReport};
+use crate::status::StatusReport;
 
 /// One follow-up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,13 +51,11 @@ fn join_words(words: &[String]) -> String {
     }
 }
 
-/// Follow-ups the status report implies.
-pub fn from_report(report: &StatusReport) -> Vec<FollowUp> {
-    let mut out = Vec::new();
-    if report.notes.contains(&Note::LoginShellNotRecorded) {
-        out.push(FollowUp::OpenShell);
-    }
-    out
+/// Follow-ups the status report implies. `login_shell: null` means no
+/// `[bootstrap.user]` setting, not a shell change, so the report adds none;
+/// a real login-shell change is reported by the apply log.
+pub fn from_report(_report: &StatusReport) -> Vec<FollowUp> {
+    Vec::new()
 }
 
 /// Follow-ups found in the apply log. Unrecognised lines are ignored.
@@ -70,7 +68,9 @@ pub fn from_log<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<FollowUp> {
 }
 
 pub(crate) fn record_log_line(items: &mut Vec<FollowUp>, line: &str) {
-    let found = relaunch(line).or_else(|| hook_skipped(line));
+    let found = relaunch(line)
+        .or_else(|| hook_skipped(line))
+        .or_else(|| new_login_session(line));
     if let Some(item) = found
         && !items.contains(&item)
     {
@@ -85,14 +85,27 @@ fn relaunch(line: &str) -> Option<FollowUp> {
         return None;
     }
     let after = &line[lower.find("killall")? + "killall".len()..];
-    let list = after.split(')').next()?;
+    let list = after.split([')', '\n']).next()?;
     let apps: Vec<String> = list
         .split(|c: char| c == '/' || c == ',' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|w| !w.is_empty() && *w != "and" && w.chars().all(char::is_alphanumeric))
+        .map(|w| w.trim_matches(|c: char| c == '`' || c == '\'' || c == '"'))
+        .filter(|w| {
+            !w.is_empty()
+                && *w != "and"
+                && w.chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_')
+        })
         .map(str::to_string)
         .collect();
     (!apps.is_empty()).then_some(FollowUp::Relaunch { apps })
+}
+
+/// Current mise prints `start a new login session for /bin/bash to take
+/// effect` after changing `[bootstrap.user]`.
+fn new_login_session(line: &str) -> Option<FollowUp> {
+    let lower = line.to_ascii_lowercase();
+    (lower.contains("start a new login session") || lower.contains("open a new terminal"))
+        .then_some(FollowUp::OpenShell)
 }
 
 /// `PENDING <hook>: <reason>`.
@@ -154,10 +167,20 @@ mod tests {
     }
 
     #[test]
-    fn login_shell_note_becomes_open_shell() {
+    fn null_login_shell_is_not_a_follow_up_but_apply_log_lines_are() {
         let report = StatusReport::parse(r#"{"login_shell":null}"#, "t").unwrap();
-        assert_eq!(from_report(&report), vec![FollowUp::OpenShell]);
-        let none = StatusReport::parse("{}", "t").unwrap();
-        assert!(from_report(&none).is_empty());
+        assert!(from_report(&report).is_empty());
+        assert_eq!(
+            from_log([
+                "  - relaunch apps that read changed macOS defaults (`killall Dock`)",
+                "  - start a new login session for /bin/bash to take effect",
+            ]),
+            vec![
+                FollowUp::Relaunch {
+                    apps: vec!["Dock".into()]
+                },
+                FollowUp::OpenShell
+            ]
+        );
     }
 }

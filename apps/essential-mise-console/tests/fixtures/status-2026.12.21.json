@@ -1,0 +1,116 @@
+{
+  "host": [],
+  "secrets": [],
+  "packages": {
+    "brew": {
+      "available": true,
+      "packages": [
+        {
+          "package": "starship",
+          "requested_version": "latest",
+          "desired_state": "present",
+          "state": "installed",
+          "installed_version": "1.28.1"
+        },
+        {
+          "package": "bat",
+          "requested_version": "latest",
+          "desired_state": "present",
+          "state": "installed",
+          "installed_version": "0.27.0"
+        }
+      ]
+    }
+  },
+  "accounts": [],
+  "files": [],
+  "services": [],
+  "user_services": [],
+  "firewall": [],
+  "compose": [],
+  "repos": [],
+  "dotfiles": {
+    "files": [
+      {
+        "target": "~/.config/starship.toml",
+        "source": "/Users/test/.config/mise/dotfiles/terminal/starship.toml",
+        "mode": "copy",
+        "state": "differs",
+        "reason": "content differs"
+      }
+    ],
+    "edits": [
+      {
+        "path": "~/.zshrc",
+        "edit": "block:terminal",
+        "state": "differs"
+      }
+    ]
+  },
+  "mise_shell_activate": [],
+  "macos_login_items": {
+    "entries": []
+  },
+  "macos_power": {
+    "entries": []
+  },
+  "macos_expect": {
+    "entries": []
+  },
+  "macos_spotlight": {},
+  "macos_defaults": {
+    "entries": []
+  },
+  "launchd": {
+    "agents": []
+  },
+  "launchd_daemons": {
+    "daemons": []
+  },
+  "systemd": {
+    "units": []
+  },
+  "login_shell": null,
+  "tools": [
+    {
+      "tool": "mr-boxington",
+      "requested_version": "2.5.1",
+      "resolved_version": "2.5.1",
+      "state": "installed",
+      "installed": true
+    }
+  ],
+  "plugin_deps": [],
+  "last_applied": {
+    "schema": 1,
+    "mise_version": "2026.12.21",
+    "applied_at": "2026-12-29T12:20:56.759Z",
+    "user": "test",
+    "mise_env": [
+      "alpha"
+    ],
+    "config_hash": "82a30f3779e05a0064e5833cd0d7430842efb83ed5681f10fb3c4a75e1d34adc",
+    "skip": [
+      "plugins",
+      "packages",
+      "accounts",
+      "files",
+      "services",
+      "firewall",
+      "compose",
+      "repos",
+      "dotfiles",
+      "mise-shell-activate",
+      "macos-defaults",
+      "macos-launchd-agents",
+      "macos-launchd-daemons",
+      "linux-systemd-units",
+      "user",
+      "tools",
+      "task",
+      "final-hook"
+    ],
+    "steps": {}
+  },
+  "first_run_grant": null
+}

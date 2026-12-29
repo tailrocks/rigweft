@@ -10,7 +10,7 @@ The root of the config repository is the mise global config directory
 (`~/.config/mise`, or `$MISE_CONFIG_DIR`). The engine runs mise as:
 
 ```sh
-MISE_CEILING_PATHS=<config_dir> mise -C <config_dir> ...
+MISE_CONFIG_DIR=<config_dir> MISE_CEILING_PATHS=<config_dir> mise -C <config_dir> ...
 ```
 
 Typical repository. Only `config.toml` is required; every other entry is optional:
@@ -32,7 +32,10 @@ repository live in special comments at the top of the config files themselves.
 A module is a file named `config.<name>.toml`. The module name is the part
 between `config.` and `.toml`; it is never declared anywhere else. The engine
 selects modules with mise environments (`-E <name>`). The user's persistent
-selection is stored in the untracked file `miserc.local.toml`; the console starts with all modules selected for each interactive run. `config.toml` and any `*.local.toml` file are never modules.
+selection is stored in the untracked file `miserc.local.toml` (or `miserc.toml`);
+the console starts from it, then `$MISE_ENV`, then `-E` flags, and with none of
+those selects every module. Press `s` in step 1 to save the selection. `config.toml`
+and any `*.local.toml` file are never modules.
 
 ## Metadata comments (`#:`)
 
@@ -200,17 +203,21 @@ forms with `--config`, or set `ESSENTIAL_MISE_CONFIG`:
 | Form | Example |
 | --- | --- |
 | `OWNER/REPO` | `OWNER/REPO` |
+| `OWNER/REPO?ref=<branch>` | `OWNER/REPO?ref=main` |
 | HTTPS URL | `https://github.com/OWNER/REPO.git` |
 | SSH URL | `git@github.com:OWNER/REPO.git` |
 | file URL | `file:///path/to/REPO` |
 
-`OWNER/REPO` is shorthand for `https://github.com/OWNER/REPO.git`.
+`OWNER/REPO` is shorthand for `https://github.com/OWNER/REPO.git`. Append
+`?ref=<branch>` to any GitHub shorthand or URL to adopt a branch other than the
+default branch; the checkout stays on that branch.
 
 The value is required only when the config directory is missing or empty. If a
 checkout already exists, `setup` checks that it is a non-bare worktree with an
 `origin` remote. Uncommitted changes are allowed. If you also pass `--config`,
-it must match `origin`. GitHub HTTPS and SSH forms compare equal when
-`owner/repo` matches, ignoring case and a trailing `.git`.
+it must match `origin`; with `?ref=`, the checkout must also be on that branch.
+GitHub HTTPS and SSH forms compare equal when `owner/repo` matches, ignoring
+case and a trailing `.git`.
 
 ## Setup stages
 
@@ -223,16 +230,23 @@ it must match `origin`. GitHub HTTPS and SSH forms compare equal when
 | 2 | Homebrew (latest) | Skipped when `/opt/homebrew/bin/brew` exists; otherwise runs the official installer. Then `brew update`. |
 | 3 | mise (latest stable) | Installs missing mise from `https://mise.run` and updates the standalone binary to the latest stable release. If Homebrew has the `mise` formula, setup refreshes the shims and uninstalls the formula. Homebrew dependency errors stop setup. |
 | 4 | Repository access | Probes the repository with `git ls-remote`; see below. |
-| 5 | Adopt your configuration repository | Runs `mise bootstrap --adopt <url>` when the config directory is missing or empty; otherwise validates the existing checkout. |
-| 6 | Base modules | Reads the headers, enforces `min_console`, then runs `mise -E <base modules> bootstrap --upgrade --update` with `MISE_CEILING_PATHS=<config_dir>`. |
+| 5 | Adopt your configuration repository | Runs `git clone [--branch <ref>] -- <url> <config_dir>` when the config directory is missing or empty, so nothing from the repository runs before validation; then validates the checkout, origin, requested branch, headers, and `min_console`. Otherwise validates the existing checkout. |
+| 6 | Base modules | Reads the headers, enforces `min_console`, then runs `mise -E <base modules> bootstrap --upgrade` with `MISE_CONFIG_DIR=<config_dir>` and `MISE_CEILING_PATHS=<config_dir>`. |
 
 After stage 6 the module-selection TUI opens.
 
-Stage 4 runs `GIT_TERMINAL_PROMPT=0 git ls-remote <url>`. If that fails for a
-GitHub HTTPS URL, the engine installs `gh` with Homebrew, runs
-`gh auth login --hostname github.com --git-protocol https --web` and
-`gh auth setup-git`, then retries once. For SSH URLs it prints instructions and
-stops. `file://` URLs skip the probe.
+Stage 4 runs `GIT_TERMINAL_PROMPT=0 git ls-remote <url>` (without any `?ref=`
+query) with SSH batch mode and a 30 second deadline. If that fails for a GitHub
+HTTPS URL, the engine runs pinned `gh` in an empty directory with project config
+disabled:
+
+```sh
+mise --no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth login --hostname github.com --git-protocol https --web
+mise --no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth setup-git --hostname github.com
+```
+
+Then it retries once. It does not install a separate `gh` formula. For SSH URLs
+it prints instructions and stops. `file://` URLs skip the probe.
 
 The headers are first readable after stage 5. A header problem or an unmet
 `min_console` fails the run at stage 5, before any base module is applied.

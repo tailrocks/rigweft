@@ -11,7 +11,7 @@
 use std::path::Path;
 
 /// Format the full `mise` invocation for one phase:
-/// `mise -C <dir> -E <envs…> bootstrap …`.
+/// `MISE_CONFIG_DIR=<dir> mise -C <dir> -E <envs…> bootstrap …`.
 pub fn rerun_command(
     mise_bin: &Path,
     config_dir: &Path,
@@ -19,6 +19,7 @@ pub fn rerun_command(
     phase_argv: &[String],
 ) -> String {
     let mut parts = vec![
+        format!("MISE_CONFIG_DIR={}", config_dir.display()),
         mise_bin.display().to_string(),
         "-C".to_string(),
         config_dir.display().to_string(),
@@ -54,7 +55,7 @@ mod tests {
         ];
         assert_eq!(
             rerun_command(&mise, &dir, &envs, &phase),
-            "mise -C /Users/test/.config/mise -E neovim -E shell \
+            "MISE_CONFIG_DIR=/Users/test/.config/mise mise -C /Users/test/.config/mise -E neovim -E shell \
              bootstrap packages apply brew:ripgrep"
         );
     }
@@ -72,7 +73,7 @@ mod tests {
         ];
         assert_eq!(
             rerun_command(&mise, &dir, &envs, &phase),
-            "mise -C /Users/test/.config/mise -E terminal \
+            "MISE_CONFIG_DIR=/Users/test/.config/mise mise -C /Users/test/.config/mise -E terminal \
              bootstrap --skip packages --upgrade --update"
         );
     }
@@ -90,7 +91,7 @@ mod tests {
         ];
         assert_eq!(
             rerun_command(&mise, &dir, &envs, &phase),
-            "mise -C /Users/test/.config/mise \
+            "MISE_CONFIG_DIR=/Users/test/.config/mise mise -C /Users/test/.config/mise \
              bootstrap packages apply --manager brew"
         );
     }

@@ -5,17 +5,18 @@ Termrock component library (`junie-tui`). The module catalogue comes from the
 `#:` header comments of a config repository's files (see
 `docs/config-repo.md`); the console never hardcodes module names.
 
-**Status.** These files are the design record from before v0.2.0. Where they
+**Status.** These files include the pre-v0.2.0 design record. Where they
 differ from the shipped console, `README.md`, `docs/config-repo.md`, and
-`essential-mise-console --help` win. Known differences in v0.2.0:
+`essential-mise-console --help` win. Known differences from the design record:
 
-| Spec says | v0.2.0 |
+| Spec says | Shipped console |
 | --- | --- |
 | `setup` runs stages 1-5 | `setup` runs six stages: Command Line Tools, Homebrew, mise, repository access, adoption of the config repository, base modules |
-| `setup` takes no arguments | `setup [--config SOURCE] [--dry-run]`; `--config` falls back to `$ESSENTIAL_MISE_CONFIG` |
+| `setup` takes no arguments | `setup [--config SOURCE] [--dry-run]`; `--config` falls back to `$ESSENTIAL_MISE_CONFIG` and accepts `?ref=<branch>` |
 | Module catalogue from the `config.<name>.toml` files, 29 environments | Module catalogue from the `#:` headers of your own config repository; the engine ships none |
 | Four screens: Modules, Packages, Apply, Result | Four steps: Choose modules, Review and confirm, Applying, Done or Needs attention. See `screens.md` |
-| `status` and `verify` commands | Listed in `--help`, not implemented yet: they exit 1 with a "lands in a later task" message |
+| `status` and `verify` commands listed but not implemented | `status [--json] [--missing]` and `verify [--json]` are implemented; `modules`, `packages`, and `verify` emit JSON on request |
+| No persistent selection | Step 1 starts from `-E`, `$MISE_ENV`, or `miserc.local.toml`/`miserc.toml`; `s` saves the selection through `mise bootstrap --save-env` |
 | No `lint` command | `lint` checks a config repository against the header contract |
 | `bootstrap.sh` is a ~15-line fetcher | `bootstrap.sh` also checks the platform and caches the verified download |
 
@@ -39,4 +40,5 @@ differ from the shipped console, `README.md`, `docs/config-repo.md`, and
 
 1. Unapply scope: recommended for a later phase.
 2. Visual identity: functional first, review later.
-3. Persistent selection editing: read-only hint first, editor later.
+3. Persistent selection editing is implemented through the `s` key and native
+   `mise bootstrap --save-env`; a full in-TUI editor remains later work.

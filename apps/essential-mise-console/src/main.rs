@@ -16,7 +16,13 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(EXIT_ERROR);
     }
-    let config_dir = cli::resolve_config_dir(cli.config_dir.as_deref());
+    let config_dir = match cli::resolve_config_dir(cli.config_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("essential-mise-console: {error}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
     let backend: Arc<dyn Backend> = if std::env::var("EMC_MOCK").as_deref() == Ok("1") {
         Arc::new(cli::mock_backend())
     } else {

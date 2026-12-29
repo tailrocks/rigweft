@@ -15,7 +15,7 @@ use crate::status::StatusReport;
 
 use super::{
     Action, ApplyHandle, ApplyLine, ApplyOutcome, ApplyPhase, ApplyRequest, Backend, BackendError,
-    MiseBackend, PlanEntry, ResId, Stream,
+    MiseBackend, PlanEntry, PlanReport, ResId, ResolvedPackage, Stream,
 };
 
 /// Fixed check time shown by mock reports.
@@ -41,9 +41,11 @@ pub enum MockCall {
 #[derive(Debug, Clone)]
 pub struct MockBackend {
     plan_entries: Vec<PlanEntry>,
+    plan_summary: Option<super::PlanSummary>,
     status_reports: Arc<Mutex<std::collections::VecDeque<StatusReport>>>,
     status_delay: std::time::Duration,
     status_error: Option<String>,
+    packages_error: Option<String>,
     log_lines: Vec<String>,
     origins: HashMap<ResId, Vec<String>>,
     fail: Option<ApplyPhase>,
@@ -60,6 +62,7 @@ impl MockBackend {
         let plan_doc: super::PlanDoc =
             serde_json::from_str(include_str!("../../tests/fixtures/plan.json"))
                 .expect("plan fixture parses");
+        let plan_summary = plan_doc.summary.clone();
         let plan_entries = plan_doc
             .resources
             .into_iter()
@@ -69,6 +72,12 @@ impl MockBackend {
                 current: r.current,
                 desired: r.desired,
                 action: Action::parse(&r.action),
+                origin: r.origin,
+                phase: r.phase,
+                hook_phase: r.hook_phase,
+                needs_sudo: r.needs_sudo,
+                depends_on: r.depends_on,
+                order_after: r.order_after,
             })
             .collect();
         let clean = StatusReport::parse(
@@ -78,9 +87,11 @@ impl MockBackend {
         .expect("status fixture parses");
         Self {
             plan_entries,
+            plan_summary,
             status_reports: Arc::new(Mutex::new(std::collections::VecDeque::from([clean]))),
             status_delay: std::time::Duration::ZERO,
             status_error: None,
+            packages_error: None,
             log_lines: Vec::new(),
             origins: HashMap::new(),
             fail: None,
@@ -170,6 +181,12 @@ impl MockBackend {
         self
     }
 
+    /// Make `resolved_packages` fail with this message.
+    pub fn with_packages_error(mut self, message: &str) -> Self {
+        self.packages_error = Some(message.to_string());
+        self
+    }
+
     /// Emit these log lines from a successful apply, after the phase header.
     pub fn with_log_lines(mut self, lines: &[&str]) -> Self {
         self.log_lines = lines.iter().map(|l| (*l).to_string()).collect();
@@ -213,9 +230,16 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn plan(&self, _envs: &[String], _jobs: Option<u64>) -> Result<Vec<PlanEntry>, BackendError> {
+    fn plan_report(
+        &self,
+        _envs: &[String],
+        _jobs: Option<u64>,
+    ) -> Result<PlanReport, BackendError> {
         self.record(MockCall::Plan);
-        Ok(self.plan_entries.clone())
+        Ok(PlanReport {
+            entries: self.plan_entries.clone(),
+            summary: self.plan_summary.clone(),
+        })
     }
 
     fn status(&self, _envs: &[String]) -> Result<StatusReport, BackendError> {
@@ -233,6 +257,36 @@ impl Backend for MockBackend {
             reports.front().expect("non-empty").clone()
         };
         Ok(report)
+    }
+
+    fn resolved_packages(&self, envs: &[String]) -> Result<Vec<ResolvedPackage>, BackendError> {
+        if let Some(message) = &self.packages_error {
+            return Err(BackendError::Parse(message.clone()));
+        }
+        let mut rows: Vec<ResolvedPackage> = self
+            .origins
+            .iter()
+            .filter(|(_, declared)| {
+                envs.is_empty() || declared.iter().any(|env| envs.contains(env))
+            })
+            .map(|(id, _)| ResolvedPackage {
+                manager: id.kind.clone(),
+                name: id.name.clone(),
+                state: "missing".to_string(),
+                absent: false,
+                requested_version: None,
+                installed_version: None,
+                display_name: None,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.manager.as_str(), a.name.as_str()).cmp(&(b.manager.as_str(), b.name.as_str()))
+        });
+        Ok(rows)
+    }
+
+    fn save_envs(&self, envs: &[String]) -> Result<String, BackendError> {
+        Ok(format!("saved env = {:?}", envs))
     }
 
     fn spawn_apply(
@@ -265,7 +319,10 @@ impl Backend for MockBackend {
         };
         emit(Stream::System, "checking administrator access".into());
         emit(Stream::System, "administrator access confirmed".into());
-        let packages = !req.keep.is_empty() || req.manager.is_some();
+        let split_packages = !req.full_bootstrap
+            && (req.packages_all || !req.keep.is_empty() || req.manager.is_some());
+        let full_packages = req.full_bootstrap && self.fail == Some(ApplyPhase::Packages);
+        let packages = split_packages || full_packages;
         let fail = self.fail.filter(|phase| match phase {
             ApplyPhase::Base => req.run_base,
             ApplyPhase::Packages => packages,
@@ -343,6 +400,10 @@ impl Backend for MockBackend {
 
     fn phase2_argv(&self, req: &ApplyRequest) -> Option<Vec<String>> {
         self.argv.phase2_argv(req)
+    }
+
+    fn phase3_argv(&self, req: &ApplyRequest) -> Option<Vec<String>> {
+        self.argv.phase3_argv(req)
     }
 
     fn mise_bin(&self) -> &Path {

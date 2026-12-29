@@ -340,6 +340,7 @@ fn status_fixtures_parse_into_typed_reports() {
         "status.json",
         "status-applied.json",
         "status-one-differs.json",
+        "status-2026.12.21.json",
     ] {
         let report = StatusReport::parse(&fixture_text(name), "12:00:00")
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -367,6 +368,9 @@ fn spawn_apply_dry_run_spawns_nothing() {
         run_base: true,
         update: true,
         upgrade: true,
+        full_bootstrap: false,
+        packages_all: false,
+        prompt_secrets: false,
         dry_run: true,
     };
     let handle = backend.spawn_apply(&req, tx).expect("spawn dry-run");
@@ -405,6 +409,9 @@ fn apply_argv_answers_yes_because_stderr_is_piped() {
         run_base: true,
         update: true,
         upgrade: true,
+        full_bootstrap: false,
+        packages_all: false,
+        prompt_secrets: false,
         dry_run: false,
     };
     let phase1 = backend.phase1_argv(&req);
@@ -426,10 +433,17 @@ fn apply_argv_answers_yes_because_stderr_is_piped() {
         "phase 2 must pass --yes too: {phase2:?}"
     );
     assert!(
+        phase2.windows(5).any(
+            |w| w == ["packages", "apply", "--update", "brew:jq", "--yes"]
+                || w == ["packages", "apply", "brew:jq", "--yes", "--yes"]
+        ),
+        "kept package stays a positional before --yes: {phase2:?}"
+    );
+    assert!(
         phase2
             .windows(4)
-            .any(|w| w == ["packages", "apply", "brew:jq", "--yes"]),
-        "kept package stays a positional before --yes: {phase2:?}"
+            .any(|w| w == ["packages", "apply", "--update", "brew:jq"]),
+        "update flag precedes kept package: {phase2:?}"
     );
 
     req.only_parts = vec!["dotfiles".to_string()];
@@ -448,9 +462,16 @@ fn apply_argv_answers_yes_because_stderr_is_piped() {
     req.manager = Some("brew".to_string());
     let managed = backend.phase2_argv(&req).expect("manager runs phase 2");
     assert!(
-        managed
-            .windows(5)
-            .any(|w| { w == ["packages", "apply", "--manager", "brew", "brew:jq"] }),
+        managed.windows(6).any(|w| {
+            w == [
+                "packages",
+                "apply",
+                "--manager",
+                "brew",
+                "--update",
+                "brew:jq",
+            ]
+        }),
         "manager flag stays before the keep-list: {managed:?}"
     );
     assert_eq!(managed.last().map(String::as_str), Some("--yes"));
@@ -520,4 +541,320 @@ fn tier2_live_status_readonly_parses() {
         .status(&["terminal".to_string()])
         .expect("live status --json parses");
     assert!(!report.checked_at.is_empty(), "live status is stamped");
+}
+
+#[test]
+fn parse_plan_preserves_hook_metadata_and_summary() {
+    let raw = br#"{
+      "resources": [
+        {"id":{"kind":"hook","name":"post-tools:1"},"current":"not run",
+         "desired":"mise exec -- echo hi","action":"run","hook_phase":"post-tools",
+         "order_after":[{"kind":"package","name":"brew:jq"}]},
+        {"id":{"kind":"package","name":"brew:jq"},"current":"missing",
+         "desired":"installed","action":"create","needs_sudo":false,
+         "origin":{"config":"config.terminal.toml","environment":"terminal"},
+         "phase":"pre-packages"}
+      ],
+      "summary":{"create":1,"update":0,"remove":0,"unchanged":0,"run":1,"unknown":0}
+    }"#;
+    let report = parse_plan(raw).expect("plan parses");
+    assert_eq!(report.entries.len(), 2);
+    let hook = &report.entries[0];
+    assert_eq!(hook.action, Action::Run);
+    assert_eq!(hook.hook_phase.as_deref(), Some("post-tools"));
+    assert_eq!(hook.order_after.len(), 1);
+    let package = &report.entries[1];
+    assert_eq!(package.action, Action::Create);
+    assert!(package.origin.is_some());
+    assert_eq!(
+        package.phase.as_ref().and_then(|v| v.as_str()),
+        Some("pre-packages")
+    );
+    let summary = report.summary.expect("summary kept");
+    assert_eq!(summary.run, 1);
+    assert_eq!(summary.create, 1);
+}
+
+#[test]
+fn parse_packages_status_filters_unavailable_and_marks_absent() {
+    let raw = br#"{
+      "brew": {"available": true, "packages": [
+        {"package":"jq","desired_state":"present","state":"missing","requested_version":"latest"},
+        {"package":"old","desired_state":"absent","state":"unexpectedly installed","installed_version":"1.0"}
+      ]},
+      "mas": {"available": false, "packages": [
+        {"package":"Xcode","desired_state":"present","state":"skipped"}
+      ]},
+      "unprefixed": {"available": true, "packages": [
+        {"package":"git","desired_state":"present","state":"skipped"}
+      ]}
+    }"#;
+    let rows = parse_packages_status(raw).expect("packages parse");
+    assert_eq!(
+        rows.len(),
+        2,
+        "unavailable manager and skipped unprefixed are left out"
+    );
+    assert_eq!(rows[0].spec(), "brew:jq");
+    assert!(!rows[0].absent);
+    assert_eq!(rows[1].spec(), "brew:old");
+    assert!(rows[1].absent);
+    assert_eq!(rows[1].installed_version.as_deref(), Some("1.0"));
+}
+
+#[test]
+fn plan_and_packages_queries_work_with_a_fake_mise() {
+    let dir = test_dir("fake-mise");
+    write_env(
+        &dir,
+        "terminal",
+        "[bootstrap.packages]\n\"brew:jq\" = \"latest\"\n",
+    );
+    let script = dir.join("mise");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  *"plan --json"*)
+    printf '%s' '{"resources":[{"id":{"kind":"hook","name":"h"},"current":"not run","desired":"true","action":"run","hook_phase":"post-tools"}],"summary":{"create":0,"update":0,"remove":0,"unchanged":0,"run":1,"unknown":0}}'
+    ;;
+  *"packages status --json"*)
+    printf '%s' '{"brew":{"available":true,"packages":[{"package":"jq","desired_state":"present","state":"missing"}]}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .expect("write fake mise");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake mise");
+    }
+    let backend = MiseBackend::new(dir.clone()).with_mise_bin(&script);
+    let report = backend
+        .plan_report(&["terminal".to_string()], None)
+        .expect("plan report");
+    assert_eq!(report.entries[0].action, Action::Run);
+    assert_eq!(report.summary.expect("summary").run, 1);
+    let packages = backend
+        .resolved_packages(&["terminal".to_string()])
+        .expect("resolved packages");
+    assert_eq!(packages[0].spec(), "brew:jq");
+    let saved = backend
+        .save_envs(&["terminal".to_string()])
+        .expect_err("fake mise exits 1 for --save-env");
+    assert!(saved.to_string().contains("save-env"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_secrets_stop_apply_before_sudo_and_list_inputs() {
+    let dir = test_dir("secret-preflight");
+    write_env(&dir, "terminal", "");
+    let script = dir.join("mise");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  *"secrets status --json"*) printf '%s' '[{"name":"cache_token","env":"MISE_CACHE_TOKEN","state":"missing"}]' ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .expect("write fake mise");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake mise");
+    }
+    let backend = MiseBackend::new(dir.clone()).with_mise_bin(&script);
+    let (tx, _rx) = termrock::runtime::external_channel();
+    let req = ApplyRequest {
+        envs: vec!["terminal".to_string()],
+        keep: Vec::new(),
+        manager: None,
+        skip_parts: Vec::new(),
+        only_parts: Vec::new(),
+        run_base: true,
+        update: false,
+        upgrade: false,
+        full_bootstrap: true,
+        packages_all: false,
+        prompt_secrets: false,
+        dry_run: false,
+    };
+    let outcome = backend.spawn_apply(&req, tx).expect("spawn apply").join();
+    match outcome {
+        ApplyOutcome::Failed {
+            code,
+            detail,
+            phase,
+        } => {
+            assert_eq!(code, Some(1));
+            assert_eq!(phase, ApplyPhase::Base);
+            assert!(
+                detail.contains("cache_token (MISE_CACHE_TOKEN)"),
+                "{detail}"
+            );
+            assert!(detail.contains("--prompt-secrets"), "{detail}");
+        }
+        other => panic!("expected preflight failure, got {other:?}"),
+    }
+    let mut req = req;
+    req.prompt_secrets = true;
+    let argv = backend.phase1_argv(&req);
+    assert!(argv.contains(&"--prompt-secrets".to_string()), "{argv:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_preflight_only_runs_for_base_phases_that_can_use_secrets() {
+    let mut req = ApplyRequest {
+        envs: vec!["terminal".to_string()],
+        keep: Vec::new(),
+        manager: None,
+        skip_parts: Vec::new(),
+        only_parts: Vec::new(),
+        run_base: true,
+        update: false,
+        upgrade: false,
+        full_bootstrap: true,
+        packages_all: false,
+        prompt_secrets: false,
+        dry_run: false,
+    };
+    assert!(apply_needs_secrets(&req));
+    req.run_base = false;
+    assert!(!apply_needs_secrets(&req));
+    req.run_base = true;
+    req.full_bootstrap = false;
+    req.only_parts = vec!["packages".to_string()];
+    assert!(!apply_needs_secrets(&req));
+    req.only_parts = vec!["dotfiles".to_string()];
+    assert!(apply_needs_secrets(&req));
+    req.only_parts.clear();
+    req.skip_parts = vec!["files".to_string(), "dotfiles".to_string()];
+    assert!(!apply_needs_secrets(&req));
+    req.skip_parts = vec!["files".to_string()];
+    assert!(apply_needs_secrets(&req));
+    req.dry_run = true;
+    assert!(!apply_needs_secrets(&req));
+    req.dry_run = false;
+    req.prompt_secrets = true;
+    assert!(!apply_needs_secrets(&req));
+}
+
+#[test]
+fn missing_secrets_query_failure_stops_apply() {
+    let dir = test_dir("secret-preflight-error");
+    write_env(&dir, "terminal", "");
+    let script = dir.join("mise");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  *"secrets status --json"*) echo 'boom' >&2; exit 2 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .expect("write fake mise");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake mise");
+    }
+    let backend = MiseBackend::new(dir.clone()).with_mise_bin(&script);
+    let (tx, _rx) = termrock::runtime::external_channel();
+    let req = ApplyRequest {
+        envs: vec!["terminal".to_string()],
+        keep: Vec::new(),
+        manager: None,
+        skip_parts: Vec::new(),
+        only_parts: Vec::new(),
+        run_base: true,
+        update: false,
+        upgrade: false,
+        full_bootstrap: true,
+        packages_all: false,
+        prompt_secrets: false,
+        dry_run: false,
+    };
+    let outcome = backend.spawn_apply(&req, tx).expect("spawn apply").join();
+    match outcome {
+        ApplyOutcome::Failed {
+            code,
+            detail,
+            phase,
+        } => {
+            assert_eq!(code, Some(1));
+            assert_eq!(phase, ApplyPhase::Base);
+            assert!(detail.contains("Secret preflight failed"), "{detail}");
+            assert!(detail.contains("boom"), "{detail}");
+        }
+        other => panic!("expected preflight failure, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_diagnostic_keeps_every_error_line_and_adds_next_action() {
+    let dir = tempfile::tempdir().expect("test working directory");
+    let mut log = std::io::BufWriter::new(tempfile::tempfile().expect("test log"));
+    let current = Arc::new(Mutex::new(None));
+    let outcome = run_phases(
+        Path::new("/bin/sh"),
+        dir.path(),
+        vec![(
+            ApplyPhase::Base,
+            "base",
+            vec![
+                "-c".into(),
+                "echo 'mise ERROR defaults write failed for com.apple.Siri' >&2
+                 echo 'mise ERROR second line: There is a billing problem with a previous purchase' >&2
+                 exit 1"
+                    .into(),
+            ],
+        )],
+        &mut |_, _, _| {},
+        &mut log,
+        &|| false,
+        &current,
+    );
+    let ApplyOutcome::Failed { detail, .. } = outcome else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert!(detail.contains("defaults write failed"), "{detail}");
+    assert!(detail.contains("billing problem"), "{detail}");
+    assert!(detail.contains("Next:"), "{detail}");
+}
+
+#[test]
+fn stream_child_does_not_wait_for_a_grandchild_holding_the_pipe() {
+    let dir = tempfile::tempdir().expect("test working directory");
+    let mut log = std::io::BufWriter::new(tempfile::tempfile().expect("test log"));
+    let current = Arc::new(Mutex::new(None));
+    let mut emitted = Vec::new();
+    let started = std::time::Instant::now();
+    let status = stream_child(
+        Path::new("/bin/sh"),
+        &["-c".to_string(), "(sleep 10) & echo ready".to_string()],
+        dir.path(),
+        &mut |_, text, _| emitted.push(text),
+        &mut log,
+        &current,
+        true,
+    )
+    .expect("stream child");
+    assert_eq!(status, None);
+    assert!(emitted.iter().any(|line| line == "ready"), "{emitted:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "grandchild held the pipe for {:?}",
+        started.elapsed()
+    );
 }

@@ -19,17 +19,22 @@ The launcher does three things (`[1/3]` to `[3/3]`): it checks for Apple silicon
 1. Apple Command Line Tools (Git). Finish Apple's dialog when prompted.
 2. Homebrew: the official installer, then `brew update`. This does not upgrade installed packages.
 3. mise. Setup installs missing mise from `https://mise.run` and updates the standalone binary. If the Homebrew formula is installed, setup refreshes the shims and removes that formula.
-4. Repository access. For a private GitHub HTTPS URL the console installs `gh`, runs a web login, and retries once. For SSH URLs it prints instructions and stops.
-5. Adoption of the config repository into the config directory. The headers are read here; an invalid header or an unmet `min_console` stops setup.
-6. The base modules (`#: base = true`).
+4. Repository access. For a private GitHub HTTPS URL the console runs pinned `gh` through `mise --no-config --no-env --no-hooks exec`, runs a web login, and retries once. For SSH URLs it prints instructions and stops.
+5. Adoption of the config repository into the config directory. Setup clones it with `git clone`, so no code from the repository runs first; the headers are read here, and an invalid header or an unmet `min_console` stops setup before base modules apply.
+6. The base modules (`#: base = true`), through `mise bootstrap --upgrade`.
 
-The module-selection TUI then opens. Select modules with Space and press Enter to review what will change. The review lists only what is not installed or set yet; Space chooses Install or Skip this time per package, and Enter on "Apply now" starts the apply. The last step says whether the Mac matches your config, and what to do next if it does not.
+The module-selection TUI then opens. It starts from the module selection saved in
+`miserc.local.toml` (or `miserc.toml`), then `$MISE_ENV`, then `-E` flags; with
+none of those it selects every module. Select modules with Space, press `s` to
+save the selection for future runs, and press Enter to review what will change. The review lists only what is not installed or set yet; Space chooses Install or Skip this time per package, and Enter on "Apply now" starts the apply. The last step says whether the Mac matches your config, and what to do next if it does not.
 
-The default config directory is `~/.config/mise`; `XDG_CONFIG_HOME` changes its parent and `MISE_CONFIG_DIR` selects an explicit path. Unsafe aliases, symlinked path components, colon-containing paths, bare repositories, repository subdirectories, and a conflicting `origin` fail closed. A nonempty non-Git target is preserved and stops setup; move it aside first. Rerunning the launcher skips adoption, does not pull, and reopens the TUI.
+The default config directory is `~/.config/mise`; `XDG_CONFIG_HOME` changes its parent and `MISE_CONFIG_DIR` selects an explicit path. Colon-containing paths, a symlinked config directory, bare repositories, repository subdirectories, and a conflicting `origin` fail closed. A nonempty non-Git target is preserved and stops setup; move it aside first. Rerunning the launcher skips adoption, does not pull, and reopens the TUI.
 
 ## 2. Select modules persistently
 
-TUI selections are installed once and are not remembered. To persist a selection for future shells, edit the untracked `miserc.local.toml` in the config checkout, keeping existing entries:
+Press `s` on the module list to save the current selection to the untracked
+`miserc.local.toml` in the config checkout, keeping any other entries. You can
+also edit it yourself:
 
 ```toml
 env = ["terminal"]
@@ -39,12 +44,17 @@ Set the path once per shell for the commands below:
 
 ```bash
 config_dir="${MISE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mise}"
-MISE_CEILING_PATHS="$config_dir" mise -C "$config_dir" -E <module> bootstrap --dry-run
-MISE_CEILING_PATHS="$config_dir" mise -C "$config_dir" -E <module> bootstrap
-MISE_CEILING_PATHS="$config_dir" mise -C "$config_dir" -E <module> bootstrap status --missing
+export MISE_CONFIG_DIR="$config_dir" MISE_CEILING_PATHS="$config_dir"
+mise -C "$config_dir" -E <module> bootstrap --dry-run
+mise -C "$config_dir" -E <module> bootstrap
+mise -C "$config_dir" -E <module> bootstrap status --missing
 ```
 
-Always use `mise -C` with `MISE_CEILING_PATHS` so trusted projects in or above your current directory cannot contribute resources. `-E` replaces the persistent selection for one invocation; it does not uninstall anything.
+Always use `mise -C` with `MISE_CONFIG_DIR` and `MISE_CEILING_PATHS` so trusted
+projects in or above your current directory cannot contribute resources. `-E`
+replaces the persistent selection for one invocation; it does not uninstall
+anything. The headless commands are `modules`, `packages`, `status`, `verify`,
+`plan`, `apply`, `lint`, `setup`, `tui`, and `google-accounts`.
 
 ## 3. Update and upgrade
 
@@ -75,5 +85,5 @@ Then remove the module from `miserc.local.toml`. Application-owned settings, clo
 - **Existing configuration refused:** the target is not an empty directory, not a worktree, or has a different `origin`. Move it aside or fix `origin`; the engine never overwrites it.
 - **Unexpected project resources appear:** you ran mise without `MISE_CEILING_PATHS`. Use the commands above.
 - **Mac App Store packages are skipped:** sign in to the App Store, then rerun the apply.
-- **`command not found: mise` in the first new zsh window:** known issue. The shell activation block runs before `~/.local/bin` is on `PATH`. Open a new shell, or run `export PATH="$HOME/.local/bin:$PATH"`. See [AGENTS.md](../AGENTS.md#known-issues).
+- **`command not found: mise` in an existing shell:** setup writes the `~/.local/bin` and Homebrew path line to `~/.zshenv`, which new zsh windows read. A shell opened before stage 2 finished keeps its old `PATH`; open a new shell or run `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`.
 - **`This configuration requires essential-mise-console X or newer`:** the config repository raised `min_console`. Rerun the latest `bootstrap.sh` from the command above.

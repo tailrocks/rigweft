@@ -68,6 +68,8 @@ pub enum ModuleKey {
     Quit,
     /// Leave filter typing (back to navigation).
     ExitFilter,
+    /// Persist the selection through `mise bootstrap --save-env`.
+    Save,
 }
 
 /// Screen-level action returned by [`ModulesState::apply`].
@@ -79,6 +81,8 @@ pub enum ModuleAction {
     Confirm,
     /// Quit requested (caller opens the quit dialog).
     Quit,
+    /// Save the current selection to `miserc.local.toml`.
+    Save,
 }
 
 /// S1 selection state. Selection lives on stable env names outside the
@@ -92,6 +96,7 @@ pub struct ModulesState {
     cursor: usize,
     filtering: bool,
     package_counts: HashMap<String, usize>,
+    save_note: Option<String>,
 }
 
 impl ModulesState {
@@ -110,7 +115,18 @@ impl ModulesState {
             cursor: 0,
             filtering: false,
             package_counts: HashMap::new(),
+            save_note: None,
         }
+    }
+
+    /// Set the transient note shown above the primary action (save result).
+    pub fn set_save_note(&mut self, note: Option<String>) {
+        self.save_note = note;
+    }
+
+    /// The transient note, when the caller set one.
+    pub fn save_note(&self) -> Option<&str> {
+        self.save_note.as_deref()
     }
 
     /// Map a key to an intent (§3: arrows move, `Space` toggles, `/`
@@ -140,6 +156,9 @@ impl ModulesState {
         }
         if key.is_char('n') {
             return Some(ModuleKey::SelectNoneVisible);
+        }
+        if key.is_char('s') {
+            return Some(ModuleKey::Save);
         }
         if key.is(KeyCode::Enter) {
             return Some(ModuleKey::Confirm);
@@ -176,6 +195,11 @@ impl ModulesState {
                 }
             }
             ModuleKey::Quit => return ModuleAction::Quit,
+            ModuleKey::Save => {
+                if self.can_continue() {
+                    return ModuleAction::Save;
+                }
+            }
         }
         self.clamp_cursor();
         ModuleAction::None
@@ -410,6 +434,10 @@ impl ModulesOwner {
         }
     }
 
+    pub(crate) fn set_save_note(&mut self, note: Option<String>) {
+        self.state.set_save_note(note);
+    }
+
     pub(crate) fn primary_focus(&self) -> WidgetId {
         if self.state.filtering() {
             S1_FILTER
@@ -492,7 +520,9 @@ impl ModulesOwner {
             let action = self.state.apply(mapped);
             self.list.select(self.state.cursor());
             return match action {
-                ModuleAction::Confirm | ModuleAction::Quit => Response::emit(action),
+                ModuleAction::Confirm | ModuleAction::Quit | ModuleAction::Save => {
+                    Response::emit(action)
+                }
                 ModuleAction::None if mapped == ModuleKey::Confirm => Response::consumed(),
                 ModuleAction::None => Response::changed(),
             };
@@ -589,6 +619,7 @@ impl ModulesOwner {
             ("a", "all".into()),
             ("n", "none".into()),
             ("/", "search".into()),
+            ("s", "save".into()),
         ];
         hints.push(("?", "help".into()));
         hints.push(("q", "quit".into()));
@@ -681,7 +712,7 @@ impl ModulesOwner {
         let note = if hidden > 0 {
             format!("{hidden} selected hidden by search")
         } else {
-            String::new()
+            self.state.save_note().unwrap_or_default().to_string()
         };
         put(
             buf,

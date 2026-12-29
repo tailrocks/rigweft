@@ -10,7 +10,7 @@ Four steps, named by verbs. The header reads `Step n of 4 · <name>`.
 
 | Step | Name | What it does |
 | --- | --- | --- |
-| 1 | Choose modules | All modules start selected. Deselect any to leave out of this run. |
+| 1 | Choose modules | Starts from `-E`, `$MISE_ENV`, or the saved selection in `miserc.local.toml` (or `miserc.toml`); without any of those, all modules start selected. Deselect any to leave out of this run. `s` saves the selection for future runs. |
 | 2 | Review and confirm | See what will change, choose Install or Skip this time per package, then apply. |
 | 3 | Applying | Prompts for administrator access in the terminal, then runs the apply. Try again prompts if access has expired. A config checkpoint holds this step until its check is exactly satisfied or you skip it for now. It is not a fifth step. |
 | 4 | Done, or Needs attention | Says whether the Mac matches, and what to do next. |
@@ -27,6 +27,11 @@ One table (`src/screens/help.rs`, shown by `?`). Internal ids are never shown.
 - States: **Up to date**, **Needs changes**, **Failed**, **Skipped**. A state the
   console cannot interpret is shown as "Could not check", never as a difference.
 - Packages: **Install** or **Skip this time** (for this run only; not saved).
+  A package declared with `state = "absent"` stays visible as a removal row so it
+  is never silently dropped.
+
+Module selection is saved separately with `s` in step 1; package skips always
+last for one run only.
 
 Every state is a glyph plus a word, never colour alone.
 
@@ -42,6 +47,7 @@ The footer is generated from the keys that work on the current screen.
 | ? | Help: keys on this screen and the words used |
 | Space | Toggle (select a module, Install or Skip this time) |
 | / | Search (step 1) |
+| s | Save the module selection to `miserc.local.toml` (step 1) |
 | a, n | All, none (step 1 modules; step 2 packages) |
 | Ctrl+A | Select or unselect all optional modules, including hidden search results (step 1, outside search editing) |
 | h | Show or hide already-installed packages (step 2) |
@@ -76,11 +82,17 @@ this run. Both paths preserve the completed modules and settings step.
   already-set ones included. An area needs changes only when an entry really
   differs ("1 of 67 values differs: com.apple.dock tilesize (now 48, wanted 36)").
 - Applying again runs only what differs: pending packages through
-  `packages apply <specs>`, other areas through `bootstrap --only <names>` using
-  an explicit status-key to `--only` table (`src/status.rs`). An area without an
-  `--only` name makes the base phase run in full. A re-apply does not refresh and
-  upgrade everything again. The command shown by `d` and copied by `c` is built
-  from the same argv the backend executes.
+  `packages apply <specs>` followed by `packages upgrade` (or bare
+  `packages apply` when a pending removal must be routed without naming the
+  absent spec), other areas through
+  `bootstrap --only <names>` using an explicit status-key to `--only` table
+  (`src/status.rs`). An area without an `--only` name makes the base phase run in
+  full. A normal first apply is one full `mise bootstrap` invocation, so mise
+  keeps its documented phase order. A filtered apply or re-apply splits base and
+  packages and does not refresh and upgrade everything again. The command shown
+  by `d` and copied by `c` is built from the same argv the backend executes.
+- `mise` runs with `MISE_CONFIG_DIR` set to the config directory, in addition
+  to `-C`, so project config from the current directory cannot leak in.
 - If the same items still differ after applying, the screen says so and offers
   **Finish anyway** instead of another round.
 - The check runs off the UI thread: "Checking your Mac" with a spinner, then
@@ -132,12 +144,10 @@ The object has exactly the keys `check` and `accounts`. `check` is `google-accou
 
 ## Follow-ups (out of scope for this change)
 
-- Save the module selection to `miserc.local.toml`, so a repeat run starts from it.
 - Lazy per-module health (a status check per focused module, cached), so step 1
   can show an honest per-module marker.
-- Changing the apply phase order to match the documented `mise bootstrap` order
-  (packages before files, repositories, dotfiles, defaults and tools).
-- Confirm the exact per-entry state names `mise bootstrap status --json` uses for
-  a value that differs. The console recognises `differs`, `unset`, `missing` and
-  similar; any other state is shown as "Could not check" until it is added to the
-  table in `src/status.rs`.
+- A full in-TUI editor for `miserc.local.toml`; the `s` key currently saves the
+  selection through native `mise bootstrap --save-env`.
+- A richer parser for future `mise bootstrap status --json` states; the current
+  table in `src/status.rs` covers the 2026.12.21 schema and shows unknown states
+  as "Could not check".

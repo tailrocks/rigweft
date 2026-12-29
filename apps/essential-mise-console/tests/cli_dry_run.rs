@@ -51,7 +51,7 @@ fn apply_dry_run_exits_zero_and_spawns_nothing() {
 }
 
 #[test]
-fn apply_dry_run_empty_keep_skips_phase_two() {
+fn apply_dry_run_without_package_filter_runs_one_full_bootstrap() {
     // Live backend against a nonexistent binary: any spawn attempt would
     // fail, so success proves the dry-run path spawns nothing while emitting
     // the real narration.
@@ -64,15 +64,31 @@ fn apply_dry_run_empty_keep_skips_phase_two() {
         backend.clone(),
         &["emc", "-E", "terminal", "apply", "--dry-run"],
     );
-    assert_eq!(code, EXIT_OK, "empty keep-list dry-run exits 0");
+    assert_eq!(code, EXIT_OK, "full bootstrap dry-run exits 0");
     assert!(
-        out.contains("keep-list empty"),
-        "empty keep-list skips phase 2, got:\n{out}"
+        out.contains("bootstrap --upgrade --dry-run --yes"),
+        "full bootstrap includes packages, hooks and upgrades in one call, got:\n{out}"
+    );
+    assert!(
+        !out.contains("--update"),
+        "full bootstrap does not pull or refresh unless asked, got:\n{out}"
+    );
+    assert!(
+        !out.contains("--skip packages"),
+        "full bootstrap does not split packages out, got:\n{out}"
     );
     assert!(
         out.contains("dry-run:"),
         "dry-run narrates the preview, got:\n{out}"
     );
+    let (code, split) = run_with(
+        backend,
+        &["emc", "-E", "terminal", "apply", "--dry-run", "brew:jq"],
+    );
+    assert_eq!(code, EXIT_OK, "filtered dry-run exits 0:\n{split}");
+    assert!(split.contains("--skip packages"), "{split}");
+    assert!(split.contains("packages apply"), "{split}");
+    assert!(split.contains("packages upgrade"), "{split}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -126,7 +142,12 @@ fn plan_detailed_exitcode_clean_fixture_is_zero() {
     assert_eq!(code, EXIT_OK, "all-noop fixture is clean");
 }
 
+static CLI_CHECKPOINT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn with_checkpoint_mock(value: Option<&str>, body: impl FnOnce()) {
+    let _guard = CLI_CHECKPOINT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let previous = std::env::var("EMC_MOCK_CHECKPOINT").ok();
     let previous_mock = std::env::var("EMC_MOCK").ok();
     unsafe { std::env::set_var("EMC_MOCK", "1") };
@@ -267,6 +288,9 @@ fn live_backend_dry_run_spawns_nothing() {
         run_base: true,
         update: true,
         upgrade: true,
+        full_bootstrap: false,
+        packages_all: false,
+        prompt_secrets: false,
         dry_run: true,
     };
     let outcome = backend.spawn_apply(&req, tx).expect("spawn dry-run").join();
@@ -294,8 +318,9 @@ fn setup_dry_run_prints_staged_plan_with_zero_subprocesses() {
     for url in [
         "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
         "https://mise.run",
-        "GIT_TERMINAL_PROMPT=0 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git",
-        "bootstrap --adopt https://github.com/OWNER/REPO.git",
+        "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git",
+        "/usr/bin/git clone -- https://github.com/OWNER/REPO.git",
+        "--no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth login --hostname github.com --git-protocol https --web",
     ] {
         assert!(out.contains(url), "staged plan shows {url}, got:\n{out}");
     }
@@ -309,7 +334,7 @@ fn setup_dry_run_prints_staged_plan_with_zero_subprocesses() {
         "/opt/homebrew/bin/brew list --formula",
         "/opt/homebrew/bin/brew --cellar mise",
         "MISE_INSTALL_PATH=<staged-mise> /bin/sh",
-        "self-update --yes --no-plugins --minimum-release-age 0s",
+        "self-update --yes --no-plugins",
         "reshim --force",
         "HOMEBREW_NO_AUTOREMOVE=1 /opt/homebrew/bin/brew uninstall --formula --force mise",
         "/opt/homebrew/bin/brew list --formula",
@@ -381,6 +406,59 @@ fn tier2_help_matches_mise_flags() {
         !status.contains("--manager"),
         "packages status keeps having no --manager (console filters)"
     );
+}
+
+#[test]
+fn modules_and_packages_commands_return_machine_readable_rows() {
+    let starter = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../templates/config-starter"
+    );
+    let backend = std::sync::Arc::new(MockBackend::new().with_origin("brew", "bat", &["terminal"]));
+    let (code, out) = run_with(
+        backend.clone(),
+        &["emc", "--config-dir", starter, "modules", "--json"],
+    );
+    assert_eq!(code, EXIT_OK, "modules --json exits 0:\n{out}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("modules JSON array");
+    assert!(rows.iter().any(|row| row["name"] == "terminal"), "{out}");
+    let (code, out) = run_with(
+        backend,
+        &[
+            "emc",
+            "-E",
+            "terminal",
+            "--config-dir",
+            starter,
+            "packages",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "packages --json exits 0:\n{out}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("packages JSON array");
+    assert_eq!(rows[0]["spec"], "brew:bat", "{out}");
+    assert_eq!(rows[0]["declared_by"][0], "terminal", "{out}");
+}
+
+#[test]
+fn status_missing_exits_one_on_drift_and_verify_combines_status_and_plan() {
+    let backend = std::sync::Arc::new(MockBackend::new().with_status_differs(false));
+    let (code, out) = run_with(
+        backend.clone(),
+        &["emc", "-E", "terminal", "status", "--json"],
+    );
+    assert_eq!(code, EXIT_OK, "status --json exits 0:\n{out}");
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("status envelope");
+    assert!(doc["areas"].is_array(), "{out}");
+    let (code, _) = run_with(
+        backend.clone(),
+        &["emc", "-E", "terminal", "status", "--missing"],
+    );
+    assert_eq!(code, EXIT_ERROR, "status --missing reports drift");
+    let (code, out) = run_with(backend, &["emc", "-E", "terminal", "verify", "--json"]);
+    assert!(doc["areas"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(out.contains("\"plan\""), "{out}");
+    assert_eq!(code, EXIT_PARTIAL, "verify reports pending changes:\n{out}");
 }
 
 #[test]

@@ -114,7 +114,7 @@ impl ApplyScreen {
     /// phase 2 is skipped (a bare `packages apply` means *every* package).
     pub fn new(backend: std::sync::Arc<dyn Backend>, req: ApplyRequest) -> Self {
         let run_base = req.run_base;
-        let packages_phase = !req.keep.is_empty() || req.manager.is_some();
+        let packages_phase = req.packages_all || !req.keep.is_empty() || req.manager.is_some();
         let phases_total = usize::from(run_base) + usize::from(packages_phase);
         Self {
             backend,
@@ -170,6 +170,22 @@ impl ApplyScreen {
     /// Whether the worker has been started.
     pub fn started(&self) -> bool {
         self.started_at.is_some()
+    }
+
+    /// Show a failure that happened before the next worker run (for example a
+    /// failed package-status query from the review action).
+    pub fn show_error(&mut self, detail: String) {
+        self.lines.push_back(ApplyLine {
+            seq: 1,
+            stream: Stream::Stderr,
+            text: detail.clone(),
+        });
+        let phase = self.current_phase;
+        self.on_outcome(ApplyOutcome::Failed {
+            code: None,
+            detail,
+            phase,
+        });
     }
 
     /// Preserve the request so a cancelled sudo prompt can be retried.
@@ -289,6 +305,8 @@ impl ApplyScreen {
         let mut request = self.request().clone();
         if self.packages_failed() {
             request.run_base = false;
+            request.full_bootstrap = false;
+            request.packages_all = request.keep.is_empty() && request.manager.is_none();
         }
         request
     }
@@ -953,6 +971,9 @@ mod tests {
             run_base: true,
             update: true,
             upgrade: true,
+            full_bootstrap: false,
+            packages_all: false,
+            prompt_secrets: false,
             dry_run: false,
         };
         ApplyScreen::new(backend, req)
@@ -970,6 +991,45 @@ mod tests {
             code: KeyCode::Char(c),
             mods: KeyModifiers::empty(),
         }
+    }
+
+    #[test]
+    fn retry_after_full_bootstrap_package_failure_runs_bare_packages() {
+        let backend = std::sync::Arc::new(
+            MiseBackend::new(std::path::PathBuf::from("/tmp/emc-test")).with_mise_bin("mise"),
+        );
+        let req = ApplyRequest {
+            envs: vec!["terminal".to_string()],
+            keep: Vec::new(),
+            manager: None,
+            skip_parts: Vec::new(),
+            only_parts: Vec::new(),
+            run_base: true,
+            update: false,
+            upgrade: true,
+            full_bootstrap: true,
+            packages_all: false,
+            prompt_secrets: false,
+            dry_run: false,
+        };
+        let mut screen = ApplyScreen::new(backend.clone(), req);
+        screen.on_outcome(ApplyOutcome::Failed {
+            code: Some(1),
+            detail: "package failed".to_string(),
+            phase: ApplyPhase::Packages,
+        });
+        let retry = screen.retry_request();
+        assert!(!retry.run_base);
+        assert!(!retry.full_bootstrap);
+        assert!(retry.packages_all);
+        let shown = crate::reapply::commands(&*backend, &retry);
+        assert_eq!(
+            shown,
+            vec![
+                "MISE_CONFIG_DIR=/tmp/emc-test mise -C /tmp/emc-test -E terminal bootstrap packages apply --yes",
+                "MISE_CONFIG_DIR=/tmp/emc-test mise -C /tmp/emc-test -E terminal bootstrap packages upgrade --yes",
+            ]
+        );
     }
 
     #[test]
@@ -1026,8 +1086,12 @@ mod tests {
         screen.confirm_cancel();
         let rerun = screen.rerun().expect("rerun after phase 2");
         assert!(
-            rerun.contains("bootstrap packages apply brew:jq"),
+            rerun.contains("bootstrap packages apply --update brew:jq"),
             "the rerun covers every phase of the request: {rerun}"
+        );
+        assert!(
+            rerun.contains("bootstrap packages upgrade brew:jq"),
+            "the filtered upgrade phase rides along: {rerun}"
         );
         assert!(rerun.contains("-E terminal"), "envs ride along: {rerun}");
     }
@@ -1047,6 +1111,9 @@ mod tests {
             run_base: true,
             update: true,
             upgrade: true,
+            full_bootstrap: false,
+            packages_all: false,
+            prompt_secrets: false,
             dry_run: false,
         };
         let (tx, rx) = external_channel();
