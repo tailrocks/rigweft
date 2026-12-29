@@ -159,6 +159,7 @@ pub struct PackagesState {
     modules: usize,
     checking: bool,
     error: Option<String>,
+    conflict: Option<String>,
     settings_groups: usize,
     show_installed: bool,
     recovering: bool,
@@ -179,6 +180,7 @@ impl PackagesState {
             modules,
             checking: true,
             error: None,
+            conflict: None,
             settings_groups: 0,
             show_installed: false,
             recovering: false,
@@ -193,6 +195,12 @@ impl PackagesState {
     pub fn with_arm_delay(mut self, delay: Duration) -> Self {
         self.arm_delay = delay;
         self
+    }
+
+    /// Show why the current Skip choices conflict with a kept removal, or
+    /// clear the note after the choices change.
+    pub fn set_apply_conflict(&mut self, reason: Option<String>) {
+        self.conflict = reason;
     }
 
     pub(crate) fn resume_packages(&mut self, skipped: &[String]) {
@@ -364,6 +372,9 @@ impl PackagesState {
                 "Could not check this Mac ({reason}); every package is listed."
             ));
         }
+        if let Some(reason) = &self.conflict {
+            lines.push(reason.clone());
+        }
         if !self.recovering {
             lines.push(
                 "Asks for your administrator password once, at the start. Usually 5-15 minutes."
@@ -439,12 +450,14 @@ impl PackagesState {
                 && self.states[i] != RowState::Installed
             {
                 self.install[i] = !self.install[i];
+                self.conflict = None;
             }
         } else if key.is_char('a') || key.is_char('n') {
             let on = key.is_char('a');
             for i in self.changing() {
                 self.install[i] = on;
             }
+            self.conflict = None;
         } else if key.is_char('h') && self.installed_count() > 0 {
             self.show_installed = !self.show_installed;
             self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));

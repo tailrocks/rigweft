@@ -479,7 +479,7 @@ fn step2_space_skips_a_package_this_time_and_the_apply_leaves_it_out() {
 }
 
 #[test]
-fn step2_kept_absent_removals_request_a_bare_packages_apply() {
+fn step2_skipping_a_package_with_a_kept_removal_is_blocked_and_explained() {
     let backend = MockBackend::new()
         .with_origin("brew", "jq", &["alpha"])
         .with_absent_origin("brew", "old", &["alpha"]);
@@ -488,13 +488,45 @@ fn step2_kept_absent_removals_request_a_bare_packages_apply() {
     to_review(&mut app);
     app.handle_key(&char_key(' '));
     app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "packages", "conflict stays in review");
+    assert!(probe.requests().is_empty());
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        screen.contains("Cannot skip packages while removing one"),
+        "{screen}"
+    );
+    app.handle_key(&char_key(' '));
+    assert!(!render(&mut app, 100, 30).contains("Cannot skip packages while removing one"));
+    app.handle_key(&key(KeyCode::Enter));
     assert_eq!(app.screen_name(), "apply");
     let request = &probe.requests()[0];
-    assert!(
-        request.packages_all,
-        "a kept removal uses bare packages apply: {request:?}"
-    );
-    assert_eq!(request.keep, vec!["brew:old"]);
+    assert!(request.full_bootstrap);
+    assert!(!request.packages_all);
+    assert_eq!(request.keep, vec!["brew:jq", "brew:old"]);
+}
+
+#[test]
+fn step3_review_with_a_kept_removal_requests_bare_packages_apply() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"])
+        .with_failure(crate::backend::ApplyPhase::Packages);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    start_apply(&mut app);
+    finish_apply(&mut app);
+    assert_eq!(app.screen_name(), "apply", "packages failed");
+    app.handle_key(&key(KeyCode::Esc));
+    assert_eq!(app.screen_name(), "packages");
+    wait_review(&mut app);
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let requests = probe.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].run_base);
+    assert!(!requests[1].full_bootstrap);
+    assert!(requests[1].packages_all);
+    assert_eq!(requests[1].keep, vec!["brew:jq", "brew:old"]);
 }
 
 #[test]

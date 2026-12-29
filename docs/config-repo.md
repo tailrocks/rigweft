@@ -210,7 +210,9 @@ forms with `--config`, or set `ESSENTIAL_MISE_CONFIG`:
 
 `OWNER/REPO` is shorthand for `https://github.com/OWNER/REPO.git`. Append
 `?ref=<branch>` to any GitHub shorthand or URL to adopt a branch other than the
-default branch; the checkout stays on that branch.
+default branch; the checkout stays on that branch. The value is a literal branch
+name, so percent-encoded values are rejected and `?ref=feature/one` is the form
+to use.
 
 The value is required only when the config directory is missing or empty. If a
 checkout already exists, `setup` checks that it is a non-bare worktree with an
@@ -230,7 +232,7 @@ case and a trailing `.git`.
 | 2 | Homebrew (latest) | Skipped when `/opt/homebrew/bin/brew` exists; otherwise runs the official installer. Then `brew update`. |
 | 3 | mise (latest stable) | Installs missing mise from `https://mise.run` and updates the standalone binary to the latest stable release. If Homebrew has the `mise` formula, setup refreshes the shims and uninstalls the formula. Homebrew dependency errors stop setup. |
 | 4 | Repository access | Probes the repository with `git ls-remote`; see below. |
-| 5 | Adopt your configuration repository | Runs `git clone [--branch <ref>] -- <url> <config_dir>` when the config directory is missing or empty, so nothing from the repository runs before validation; then validates the checkout, origin, requested branch, headers, and `min_console`. Otherwise validates the existing checkout. |
+| 5 | Adopt your configuration repository | With `?ref=<branch>`, first runs `git ls-remote --exit-code --heads <url> refs/heads/<branch>` so a missing branch or tag fails before cloning. When the config directory is missing or empty, runs `git clone [--branch <ref>] -- <url> <config_dir>`, so nothing from the repository runs before validation; then validates the checkout, origin, requested branch, headers, and `min_console`. Otherwise validates the existing checkout. |
 | 6 | Base modules | Reads the headers, enforces `min_console`, then runs `mise -E <base modules> bootstrap --upgrade` with `MISE_CONFIG_DIR=<config_dir>` and `MISE_CEILING_PATHS=<config_dir>`. |
 
 After stage 6 the module-selection TUI opens.

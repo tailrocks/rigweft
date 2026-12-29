@@ -743,6 +743,19 @@ impl App {
             ),
             _ => return,
         };
+        if packages_all && !skipped.is_empty() {
+            if let Screen::Packages(owner) = &mut self.screen {
+                owner.state.set_apply_conflict(Some(
+                    "Cannot skip packages while removing one: mise removes packages with a \
+                     whole-list apply. Unskip every package or skip the removal."
+                        .to_string(),
+                ));
+            }
+            return;
+        }
+        if let Screen::Packages(owner) = &mut self.screen {
+            owner.state.set_apply_conflict(None);
+        }
         if self.package_recovery.is_some() && self.reapplying {
             self.skipped.extend(skipped);
         } else {
@@ -773,7 +786,9 @@ impl App {
             update: false,
             upgrade: true,
             full_bootstrap,
-            packages_all,
+            // A full bootstrap already covers every package and removal;
+            // the split bare-apply flag is only for filtered/recovery runs.
+            packages_all: packages_all && !full_bootstrap,
             prompt_secrets: false,
             dry_run: false,
         };

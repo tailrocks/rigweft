@@ -95,7 +95,9 @@ pub enum Commands {
         jobs: Option<u64>,
     },
     /// Apply configuration and packages. Without PKG or `--manager`, runs one
-    /// full `mise bootstrap` with every package and upgrades unless disabled.
+    /// `mise bootstrap` (all packages unless `--only`/`--skip` narrows the
+    /// parts, with upgrades unless disabled). With PKG or `--manager`, runs
+    /// the base parts and then `bootstrap packages apply` separately.
     Apply {
         /// Skip these parts in phase 1 (comma-separated).
         #[arg(long, value_delimiter = ',', conflicts_with = "only_parts")]
@@ -107,8 +109,9 @@ pub enum Commands {
         #[arg(short = 'm', long = "manager", value_name = "M")]
         manager: Option<String>,
         /// Kept packages as `manager:package`. With none and no `--manager`,
-        /// runs one full `mise bootstrap` including all packages; with packages
-        /// or a manager, phase 1 skips packages and phase 2 applies them.
+        /// the whole bootstrap runs in one call (all packages unless
+        /// `--only`/`--skip` narrows the parts); with packages or a manager,
+        /// the base parts and `bootstrap packages apply` run separately.
         #[arg(value_name = "PKG")]
         packages: Vec<String>,
         /// Refresh package manager metadata and update repositories (off unless passed).
@@ -921,7 +924,8 @@ fn run_apply(
     let envs = resolve_envs(&cli.env);
     let keep: Vec<String> = packages.to_vec();
     let full_bootstrap = keep.is_empty() && manager.is_none();
-    if !dry_run && !cli.yes && !confirm(&envs, &keep, full_bootstrap, manager, upgrade) {
+    if !dry_run && !cli.yes && !confirm(&envs, &keep, full_bootstrap, manager, upgrade, skip, only)
+    {
         return EXIT_ERROR;
     }
     if !dry_run && let Err(e) = backend.authenticate() {
@@ -1003,28 +1007,52 @@ fn confirm_prompt(
     full_bootstrap: bool,
     manager: Option<&str>,
     upgrade: bool,
+    skip_parts: &[String],
+    only_parts: &[String],
 ) -> String {
-    let mode = if full_bootstrap {
-        if upgrade {
-            "full bootstrap: all packages, upgrading installed packages".to_string()
-        } else {
-            "full bootstrap: all packages, no upgrades".to_string()
-        }
-    } else if let Some(manager) = manager {
-        format!(
-            "packages for manager {manager}, {} kept{}",
-            keep.len(),
-            if upgrade { ", upgrades on" } else { "" }
-        )
-    } else if keep.is_empty() {
-        "no package changes".to_string()
+    let upgrade_note = if upgrade {
+        ", upgrading installed packages"
     } else {
-        format!(
-            "{} package{} kept{}",
-            keep.len(),
-            if keep.len() == 1 { "" } else { "s" },
-            if upgrade { ", upgrades on" } else { "" }
-        )
+        ""
+    };
+    let mode = if full_bootstrap {
+        let filters = if !only_parts.is_empty() {
+            format!(" --only {}", only_parts.join(","))
+        } else if !skip_parts.is_empty() {
+            format!(" --skip {}", skip_parts.join(","))
+        } else {
+            String::new()
+        };
+        let packages = if !only_parts.is_empty() {
+            if only_parts.iter().any(|part| part == "packages") {
+                "all packages included"
+            } else {
+                "packages not included"
+            }
+        } else if skip_parts.iter().any(|part| part == "packages") {
+            "packages skipped"
+        } else {
+            "all packages"
+        };
+        format!("one mise bootstrap{filters}: {packages}{upgrade_note}")
+    } else {
+        let phase1 = if !only_parts.is_empty() {
+            format!("parts {}", only_parts.join(","))
+        } else {
+            "base parts".to_string()
+        };
+        let packages = if let Some(manager) = manager {
+            format!("packages for manager {manager}, {} kept", keep.len())
+        } else if keep.is_empty() {
+            "no package phase".to_string()
+        } else {
+            format!(
+                "{} package{} kept",
+                keep.len(),
+                if keep.len() == 1 { "" } else { "s" }
+            )
+        };
+        format!("{phase1}, then {packages}{upgrade_note}")
     };
     format!("Apply to [{}] ({mode})? [y/N] ", envs.join(","))
 }
@@ -1036,12 +1064,22 @@ fn confirm(
     full_bootstrap: bool,
     manager: Option<&str>,
     upgrade: bool,
+    skip_parts: &[String],
+    only_parts: &[String],
 ) -> bool {
     use std::io::Write as _;
     let _ = write!(
         std::io::stderr(),
         "{}",
-        confirm_prompt(envs, keep, full_bootstrap, manager, upgrade)
+        confirm_prompt(
+            envs,
+            keep,
+            full_bootstrap,
+            manager,
+            upgrade,
+            skip_parts,
+            only_parts
+        )
     );
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -1056,17 +1094,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirm_prompt_names_full_bootstrap_packages_and_upgrades() {
+    fn confirm_prompt_names_the_actual_apply_scope() {
         let envs = vec!["terminal".to_string()];
-        let full = confirm_prompt(&envs, &[], true, None, true);
-        assert!(full.contains("full bootstrap"), "{full}");
+        let full = confirm_prompt(&envs, &[], true, None, true, &[], &[]);
+        assert!(full.contains("one mise bootstrap"), "{full}");
         assert!(full.contains("all packages"), "{full}");
         assert!(full.contains("upgrading"), "{full}");
-        let split = confirm_prompt(&envs, &["brew:jq".to_string()], false, None, true);
+        let skip = confirm_prompt(&envs, &[], true, None, true, &["packages".to_string()], &[]);
+        assert!(skip.contains("--skip packages"), "{skip}");
+        assert!(skip.contains("packages skipped"), "{skip}");
+        assert!(!skip.contains("all packages"), "{skip}");
+        let only = confirm_prompt(&envs, &[], true, None, true, &[], &["files".to_string()]);
+        assert!(only.contains("--only files"), "{only}");
+        assert!(only.contains("packages not included"), "{only}");
+        let split = confirm_prompt(&envs, &["brew:jq".to_string()], false, None, true, &[], &[]);
         assert!(split.contains("1 package kept"), "{split}");
-        assert!(!split.contains("full bootstrap"), "{split}");
-        let manager = confirm_prompt(&envs, &[], false, Some("brew"), false);
+        assert!(!split.contains("one mise bootstrap"), "{split}");
+        let manager = confirm_prompt(&envs, &[], false, Some("brew"), false, &[], &[]);
         assert!(manager.contains("manager brew"), "{manager}");
+        assert!(!manager.contains("upgrading"), "{manager}");
     }
 
     #[test]
