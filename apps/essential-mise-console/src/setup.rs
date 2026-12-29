@@ -473,6 +473,35 @@ fn capture(program: &str, args: &[&str]) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("{program} output not UTF-8: {e}"))
 }
 
+/// A git command with every inherited `GIT_*` variable removed, so caller or
+/// project environment cannot inject config, URL rewrites, or credential
+/// helpers. Only the noninteractive settings below are added back.
+fn sanitized_git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command.env("GIT_TERMINAL_PROMPT", "0").env(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o ConnectTimeout=10",
+    );
+    command
+}
+
+fn git_capture(args: &[&str]) -> Result<String, String> {
+    let out = sanitized_git_command()
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn /usr/bin/git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("/usr/bin/git exited {}", out.status));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("/usr/bin/git output not UTF-8: {e}"))
+}
+
 fn brew_has_mise() -> Result<bool, String> {
     let formulae = capture(BREW_BIN, &["list", "--formula"])?;
     Ok(formulae.lines().any(|formula| formula == "mise"))
@@ -567,8 +596,8 @@ fn execute_setup_plan(
         };
 
     // Stage 1: CLT, skipped when the tools already answer.
-    let clt_ready = capture("/usr/bin/xcode-select", &["-p"]).is_ok()
-        && capture("/usr/bin/git", &["--version"]).is_ok();
+    let clt_ready =
+        capture("/usr/bin/xcode-select", &["-p"]).is_ok() && git_capture(&["--version"]).is_ok();
     if !clt_ready {
         let _ = writeln!(out, "stage 1/{STAGE_COUNT}: {}", stage_title(stages, 1));
         let _ = std::process::Command::new("/usr/bin/xcode-select")
@@ -603,7 +632,7 @@ fn execute_setup_plan(
                 "Command Line Tools are not ready. Finish installation, then rerun.".to_string(),
             ));
         }
-        if capture("/usr/bin/git", &["--version"]).is_err() {
+        if git_capture(&["--version"]).is_err() {
             return Err((
                 1,
                 "Git is not ready. Finish Command Line Tools installation, then rerun.".to_string(),
@@ -886,18 +915,13 @@ fn execute_setup_plan(
                         ),
                     )
                 })?;
-            let mut command = std::process::Command::new("/usr/bin/git");
+            let mut command = sanitized_git_command();
             command
                 .args(git_clone_args(
                     source.base_url(),
                     source.ref_name.as_deref(),
                     staging.path(),
                 ))
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env(
-                    "GIT_SSH_COMMAND",
-                    "ssh -o BatchMode=yes -o ConnectTimeout=10",
-                )
                 .stdin(std::process::Stdio::null());
             crate::backend::apply_child_path(&mut command);
             let output = command
@@ -911,6 +935,23 @@ fn execute_setup_plan(
                 ));
             }
             validate_config_checkout(staging.path()).map_err(|m| (5, m))?;
+            let origin = capture_git_origin(staging.path()).map_err(|m| (5, m))?;
+            if origin.is_empty() {
+                return Err((
+                    5,
+                    "Cloned config has no origin remote; refusing to adopt.".to_string(),
+                ));
+            }
+            if !source.matches_origin(&origin) {
+                return Err((
+                    5,
+                    format!(
+                        "Cloned config origin ({origin}) does not match --config ({}); \
+                         refusing to adopt.",
+                        source.base_url()
+                    ),
+                ));
+            }
             if let Some(expected) = source.ref_name.as_deref() {
                 let branch = checkout_branch(staging.path()).map_err(|m| (5, m))?;
                 if branch != expected {
@@ -922,6 +963,18 @@ fn execute_setup_plan(
                         ),
                     ));
                 }
+            }
+            if std::fs::symlink_metadata(staging.path())
+                .map(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+                .unwrap_or(true)
+            {
+                return Err((
+                    5,
+                    format!(
+                        "Temporary clone directory {} was replaced during setup; refusing to adopt.",
+                        staging.path().display()
+                    ),
+                ));
             }
             #[cfg(unix)]
             {
@@ -1168,32 +1221,44 @@ fn reject_symlink_components(path: &std::path::Path) -> Result<(), String> {
 }
 
 fn checkout_branch(dir: &std::path::Path) -> Result<String, String> {
-    capture(
-        "/usr/bin/git",
-        &[
-            "-C",
-            &dir.display().to_string(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ],
-    )
+    git_capture(&[
+        "-C",
+        &dir.display().to_string(),
+        "rev-parse",
+        "--abbrev-ref",
+        "HEAD",
+    ])
     .map(|branch| branch.trim().to_string())
     .map_err(|e| format!("Cannot read the config checkout branch: {e}"))
 }
 
 /// Validate the adopted config checkout (`bootstrap.sh:111-123`).
 fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err(format!(
-            "Configuration directory was not created: {}",
-            dir.display()
-        ));
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "Config path {} is a symlink; choose a real directory.",
+                dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "Configuration directory was not created: {}",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Err(format!(
+                "Configuration directory was not created: {}",
+                dir.display()
+            ));
+        }
     }
     for name in ["miserc.local.toml", "miserc.toml"] {
         crate::backend::validate_miserc_file(dir, name)?;
     }
-    let git = |args: &[&str]| capture("/usr/bin/git", args);
+    let git = |args: &[&str]| git_capture(args);
     let inside = git(&[
         "-C",
         &dir.display().to_string(),
@@ -1236,16 +1301,13 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
 
 /// Read the config checkout's origin URL.
 fn capture_git_origin(dir: &std::path::Path) -> Result<String, String> {
-    capture(
-        "/usr/bin/git",
-        &[
-            "-C",
-            &dir.display().to_string(),
-            "remote",
-            "get-url",
-            "origin",
-        ],
-    )
+    git_capture(&[
+        "-C",
+        &dir.display().to_string(),
+        "remote",
+        "get-url",
+        "origin",
+    ])
     .map(|s| s.trim().to_string())
 }
 
@@ -1256,18 +1318,12 @@ fn run_git_probe(args: &[&str]) -> bool {
     let Ok(work) = tempfile::Builder::new().prefix("emc-git-probe-").tempdir() else {
         return false;
     };
-    let mut command = std::process::Command::new("/usr/bin/git");
+    let mut command = sanitized_git_command();
+    command.args(args).current_dir(work.path());
+    if let Some(parent) = work.path().parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
     command
-        .args(args)
-        .current_dir(work.path())
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o ConnectTimeout=10",
-        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

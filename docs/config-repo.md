@@ -30,8 +30,11 @@ repository live in special comments at the top of the config files themselves.
 ## Modules
 
 A module is a file named `config.<name>.toml`. The module name is the part
-between `config.` and `.toml`; it is never declared anywhere else. The engine
-selects modules with mise environments (`-E <name>`). The user's persistent
+between `config.` and `.toml`; it is never declared anywhere else. Names must
+start with an ASCII letter or digit and contain only ASCII letters, digits,
+`_`, `-`, or `.`; other `config.*.toml` filenames are manifest and lint errors
+and are not selectable. The engine selects modules with mise environments
+(`-E <name>`). The user's persistent
 selection is stored in the untracked file `miserc.local.toml` (or `miserc.toml`);
 the console starts from it, then `$MISE_ENV`, then `-E` flags, and with none of
 those selects every module. Press `s` in step 1 to save the selection. `config.toml`
