@@ -477,8 +477,14 @@ fn capture(program: &str, args: &[&str]) -> Result<String, String> {
 /// project environment cannot inject config, URL rewrites, or credential
 /// helpers. Only the noninteractive settings below are added back.
 fn sanitized_git_command() -> std::process::Command {
+    git_command_with_env(std::env::vars_os())
+}
+
+fn git_command_with_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> std::process::Command {
     let mut command = std::process::Command::new("/usr/bin/git");
-    for (key, _) in std::env::vars_os() {
+    for (key, _) in vars {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
         }
@@ -936,22 +942,7 @@ fn execute_setup_plan(
             }
             validate_config_checkout(staging.path()).map_err(|m| (5, m))?;
             let origin = capture_git_origin(staging.path()).map_err(|m| (5, m))?;
-            if origin.is_empty() {
-                return Err((
-                    5,
-                    "Cloned config has no origin remote; refusing to adopt.".to_string(),
-                ));
-            }
-            if !source.matches_origin(&origin) {
-                return Err((
-                    5,
-                    format!(
-                        "Cloned config origin ({origin}) does not match --config ({}); \
-                         refusing to adopt.",
-                        source.base_url()
-                    ),
-                ));
-            }
+            check_clone_origin(source, &origin).map_err(|m| (5, m))?;
             if let Some(expected) = source.ref_name.as_deref() {
                 let branch = checkout_branch(staging.path()).map_err(|m| (5, m))?;
                 if branch != expected {
@@ -1300,15 +1291,52 @@ fn validate_config_checkout(dir: &std::path::Path) -> Result<(), String> {
 }
 
 /// Read the config checkout's origin URL.
+fn check_clone_origin(source: &ConfigSource, origin: &str) -> Result<(), String> {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return Err("Cloned config has no origin remote; refusing to adopt.".to_string());
+    }
+    if !source.matches_origin(origin) {
+        return Err(format!(
+            "Cloned config origin ({origin}) does not match --config ({}); refusing to adopt.",
+            source.base_url()
+        ));
+    }
+    Ok(())
+}
+
 fn capture_git_origin(dir: &std::path::Path) -> Result<String, String> {
-    git_capture(&[
-        "-C",
-        &dir.display().to_string(),
-        "remote",
-        "get-url",
-        "origin",
-    ])
-    .map(|s| s.trim().to_string())
+    capture_git_origin_in(dir, None)
+}
+
+/// Read `remote.origin.url` from the local config without `insteadOf`
+/// expansion, optionally with a test `HOME`.
+fn capture_git_origin_in(
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut command = sanitized_git_command();
+    if let Some(home) = home {
+        command.env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let out = command
+        .args([
+            "-C",
+            &dir.display().to_string(),
+            "config",
+            "--local",
+            "--get",
+            "remote.origin.url",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn /usr/bin/git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("/usr/bin/git exited {}", out.status));
+    }
+    String::from_utf8(out.stdout)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("/usr/bin/git output not UTF-8: {e}"))
 }
 
 /// Run a read-only git probe from an empty temporary directory without ever
@@ -1605,6 +1633,113 @@ mod tests {
         let err = validate_config_checkout(&config_dir).expect_err("symlink miserc");
         assert!(err.contains("miserc.local.toml"), "{err}");
         assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitized_git_command_strips_inherited_git_variables() {
+        let vars = [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "url.file:///tmp/x.insteadOf"),
+            ("GIT_CONFIG_VALUE_0", "https://example.invalid/repo"),
+            ("GIT_DIR", "/tmp/x"),
+            ("GIT_CONFIG_GLOBAL", "/tmp/gitconfig"),
+            ("PATH", "/usr/bin"),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                std::ffi::OsString::from(key),
+                std::ffi::OsString::from(value),
+            )
+        });
+        let command = git_command_with_env(vars);
+        let envs: Vec<_> = command.get_envs().collect();
+        for key in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_DIR",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(name, value)| { *name == std::ffi::OsStr::new(key) && value.is_none() }),
+                "{key} must be removed: {envs:?}"
+            );
+        }
+        assert_eq!(
+            envs.iter()
+                .find(|(name, _)| *name == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"))
+                .and_then(|(_, value)| *value),
+            Some(std::ffi::OsStr::new("0"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_origin_check_ignores_instead_of_rewrites() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp");
+        let root = base.join(format!("emc-setup-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let home = root.join("home");
+        let clone = root.join("clone");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let run = |args: &[&str]| {
+            let out = sanitized_git_command()
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", &src.display().to_string()]);
+        run(&[
+            "-C",
+            &src.display().to_string(),
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[url \"file://{}\"]\n\tinsteadOf = https://example.invalid/repo\n",
+                src.display()
+            ),
+        )
+        .expect("write gitconfig");
+        let out = sanitized_git_command()
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["clone", "-q", "https://example.invalid/repo"])
+            .arg(&clone)
+            .output()
+            .expect("git clone runs");
+        assert!(
+            out.status.success(),
+            "rewritten clone succeeds: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let origin = capture_git_origin_in(&clone, Some(&home))
+            .expect("stored origin reads without rewrite");
+        assert_eq!(origin, "https://example.invalid/repo");
+        let source = ConfigSource::parse("https://example.invalid/repo").expect("source");
+        assert!(check_clone_origin(&source, &origin).is_ok());
+        let mismatch = check_clone_origin(&source, "https://example.invalid/other")
+            .expect_err("mismatched origin is rejected");
+        assert!(mismatch.contains("does not match"), "{mismatch}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
