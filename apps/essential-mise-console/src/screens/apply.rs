@@ -110,8 +110,9 @@ pub struct ApplyScreen {
 }
 
 impl ApplyScreen {
-    /// Build for a request. Phase count follows the keep-list: empty means
-    /// phase 2 is skipped (a bare `packages apply` means *every* package).
+    /// Build for a request. The packages phase runs whenever packages are
+    /// kept, a manager is set, or `packages_all` is requested (a bare
+    /// `packages apply` means *every* package).
     pub fn new(backend: std::sync::Arc<dyn Backend>, req: ApplyRequest) -> Self {
         let run_base = req.run_base;
         let packages_phase = req.packages_all || !req.keep.is_empty() || req.manager.is_some();
@@ -175,8 +176,12 @@ impl ApplyScreen {
     /// Show a failure that happened before the next worker run (for example a
     /// failed package-status query from the review action).
     pub fn show_error(&mut self, detail: String) {
-        self.lines.push_back(ApplyLine {
-            seq: 1,
+        let seq = self
+            .lines
+            .back()
+            .map_or(1, |line| line.seq.saturating_add(1));
+        self.push_line(ApplyLine {
+            seq,
             stream: Stream::Stderr,
             text: detail.clone(),
         });
@@ -192,8 +197,12 @@ impl ApplyScreen {
     pub fn authentication_failed(&mut self, detail: String) {
         self.administrator = AdministratorAccess::Failed;
         let text = format!("administrator access failed: {detail}");
-        self.lines.push_back(ApplyLine {
-            seq: 1,
+        let seq = self
+            .lines
+            .back()
+            .map_or(1, |line| line.seq.saturating_add(1));
+        self.push_line(ApplyLine {
+            seq,
             stream: Stream::System,
             text: text.clone(),
         });
@@ -306,7 +315,8 @@ impl ApplyScreen {
         if self.packages_failed() {
             request.run_base = false;
             request.full_bootstrap = false;
-            request.packages_all = request.keep.is_empty() && request.manager.is_none();
+            request.packages_all =
+                request.packages_all || (request.keep.is_empty() && request.manager.is_none());
         }
         request
     }
@@ -460,7 +470,8 @@ impl ApplyScreen {
                 StepState::Queued
             }
         };
-        let packages_planned = !self.req.keep.is_empty() || self.req.manager.is_some();
+        let packages_planned =
+            self.req.packages_all || !self.req.keep.is_empty() || self.req.manager.is_some();
         let base_done_at = 1;
         let packages_done_at = usize::from(self.req.run_base) + 1;
         vec![
@@ -1030,6 +1041,62 @@ mod tests {
                 "MISE_CONFIG_DIR=/tmp/emc-test mise -C /tmp/emc-test -E terminal bootstrap packages upgrade --yes",
             ]
         );
+    }
+
+    #[test]
+    fn retry_keeps_packages_all_and_the_packages_rail_for_removals() {
+        let backend = std::sync::Arc::new(
+            MiseBackend::new(std::path::PathBuf::from("/tmp/emc-test")).with_mise_bin("mise"),
+        );
+        let req = ApplyRequest {
+            envs: vec!["terminal".to_string()],
+            keep: vec!["brew:old".to_string()],
+            manager: None,
+            skip_parts: Vec::new(),
+            only_parts: Vec::new(),
+            run_base: true,
+            update: false,
+            upgrade: true,
+            full_bootstrap: false,
+            packages_all: true,
+            prompt_secrets: false,
+            dry_run: false,
+        };
+        let mut screen = ApplyScreen::new(backend, req);
+        screen.on_outcome(ApplyOutcome::Failed {
+            code: Some(1),
+            detail: "package failed".to_string(),
+            phase: ApplyPhase::Packages,
+        });
+        let retry = screen.retry_request();
+        assert!(retry.packages_all);
+        assert_eq!(retry.keep, vec!["brew:old"]);
+        assert_eq!(screen.rail()[2].1, StepState::Failed);
+        let mut rail_screen = ApplyScreen::new(
+            std::sync::Arc::new(
+                MiseBackend::new(std::path::PathBuf::from("/tmp/emc-test")).with_mise_bin("mise"),
+            ),
+            ApplyRequest {
+                envs: vec!["terminal".to_string()],
+                keep: vec!["brew:old".to_string()],
+                manager: None,
+                skip_parts: Vec::new(),
+                only_parts: Vec::new(),
+                run_base: false,
+                update: false,
+                upgrade: false,
+                full_bootstrap: false,
+                packages_all: true,
+                prompt_secrets: false,
+                dry_run: false,
+            },
+        );
+        rail_screen.push_line(ApplyLine {
+            seq: 1,
+            stream: Stream::System,
+            text: "administrator access confirmed".into(),
+        });
+        assert_eq!(rail_screen.rail()[2].1, StepState::Running);
     }
 
     #[test]

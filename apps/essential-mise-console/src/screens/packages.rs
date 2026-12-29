@@ -269,6 +269,13 @@ impl PackagesState {
         self.changing().into_iter().any(|i| self.rows[i].absent)
     }
 
+    /// Whether any kept row that still changes asks for removal.
+    pub fn has_kept_removal(&self) -> bool {
+        self.changing()
+            .into_iter()
+            .any(|i| self.install[i] && self.rows[i].absent)
+    }
+
     /// Packages that will be installed: `manager:name`, in row order.
     pub fn install_specs(&self) -> Vec<String> {
         self.changing()

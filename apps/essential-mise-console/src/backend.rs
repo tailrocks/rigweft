@@ -1,13 +1,15 @@
-//! Stock-`mise bootstrap` backend: read-only queries plus two-phase apply.
+//! Stock-`mise bootstrap` backend: read-only queries plus full or split apply.
 //!
-//! Command construction follows locked input L6: `mise -C <config-dir> -E
-//! <envs> bootstrap …` with `MISE_CEILING_PATHS=<config-dir>`. Phase 1 runs
-//! `bootstrap --skip packages --upgrade --update --yes`; phase 2 runs
-//! `bootstrap packages apply <kept…> --yes` and is skipped when the keep-list
-//! is empty (a bare `packages apply` means *every* package). The worker pipes
-//! stderr, so mise will not ask before it replaces a copy-mode file that
-//! history does not keep. `--yes` answers that prompt. The console confirms
-//! the apply before the worker starts.
+//! Command construction follows locked input L6: `MISE_CONFIG_DIR=<config-dir>
+//! MISE_CEILING_PATHS=<config-dir> mise -C <config-dir> -E <envs> bootstrap …`.
+//! A normal apply runs one full `bootstrap --upgrade --yes`. A split apply
+//! runs phase 1 `bootstrap --skip packages --upgrade --yes`, phase 2
+//! `bootstrap packages apply [<kept…>] --yes`, and phase 3 `packages upgrade`.
+//! In the split flow an empty keep-list skips phase 2 unless `packages_all`
+//! asks for a bare `packages apply` (all packages: retry or removal repair).
+//! The worker pipes stderr, so mise will not ask before it replaces a
+//! copy-mode file that history does not keep. `--yes` answers that prompt.
+//! The console confirms the apply before the worker starts.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek};
@@ -170,7 +172,7 @@ pub enum ApplyPhase {
     /// Base phase: either one full `mise bootstrap --yes` or the filtered
     /// base parts (`bootstrap --skip packages … --yes`).
     Base,
-    /// Package phases: `bootstrap packages apply <kept…> --yes` followed by
+    /// Package phases: `bootstrap packages apply [<kept…>] --yes` followed by
     /// `bootstrap packages upgrade` for a filtered apply with upgrades.
     Packages,
 }
@@ -180,7 +182,8 @@ pub enum ApplyPhase {
 pub struct ApplyRequest {
     /// Selected environments (passed as repeated `-E` flags).
     pub envs: Vec<String>,
-    /// Kept packages as `manager:package`. Used by the split package phase.
+    /// Kept packages as `manager:package`. Used by the split package phase
+    /// unless `packages_all` asks for every package.
     pub keep: Vec<String>,
     /// Parts to skip in phase 1 (`--skip`). Mutually exclusive with `only_parts`.
     pub skip_parts: Vec<String>,
@@ -811,14 +814,18 @@ impl Backend for MiseBackend {
             .map_err(|e| BackendError::Parse(e.to_string()))?;
         let mut settings = self.base_command(envs);
         settings.args(["settings", "status", "--json"]);
-        if let Ok(out) = run_with_timeout(&mut settings, QUERY_TIMEOUT)
-            && out.status.success()
-        {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            report = report
-                .with_settings_json(&raw)
-                .map_err(|e| BackendError::Parse(e.to_string()))?;
+        let out = run_with_timeout(&mut settings, QUERY_TIMEOUT)?;
+        if !out.status.success() {
+            return Err(BackendError::Parse(format!(
+                "mise bootstrap settings status exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
         }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        report = report
+            .with_settings_json(&raw)
+            .map_err(|e| BackendError::Parse(e.to_string()))?;
         let mut secrets = self.base_command(envs);
         secrets.args(["secrets", "status", "--json"]);
         let out = run_with_timeout(&mut secrets, QUERY_TIMEOUT)?;

@@ -650,6 +650,38 @@ esac
 }
 
 #[test]
+fn status_fails_closed_when_settings_query_fails() {
+    let dir = test_dir("status-settings-failure");
+    write_env(&dir, "terminal", "");
+    let script = dir.join("mise");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  *"settings status --json"*) echo 'settings boom' >&2; exit 2 ;;
+  *"secrets status --json"*) printf '%s' '[]' ;;
+  *"status --json"*) printf '%s' '{}' ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .expect("write fake mise");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake mise");
+    }
+    let backend = MiseBackend::new(dir.clone()).with_mise_bin(&script);
+    let error = backend
+        .status(&["terminal".to_string()])
+        .expect_err("settings query failure must fail status");
+    assert!(error.to_string().contains("settings status"), "{error}");
+    assert!(error.to_string().contains("settings boom"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn missing_secrets_stop_apply_before_sudo_and_list_inputs() {
     let dir = test_dir("secret-preflight");
     write_env(&dir, "terminal", "");

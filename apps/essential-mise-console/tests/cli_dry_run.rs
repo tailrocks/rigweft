@@ -318,7 +318,7 @@ fn setup_dry_run_prints_staged_plan_with_zero_subprocesses() {
     for url in [
         "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
         "https://mise.run",
-        "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git",
+        "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote https://github.com/OWNER/REPO.git",
         "/usr/bin/git clone -- https://github.com/OWNER/REPO.git",
         "--no-config --no-env --no-hooks exec gh@2.108.0 -- gh auth login --hostname github.com --git-protocol https --web",
     ] {
@@ -333,7 +333,7 @@ fn setup_dry_run_prints_staged_plan_with_zero_subprocesses() {
     for command in [
         "/opt/homebrew/bin/brew list --formula",
         "/opt/homebrew/bin/brew --cellar mise",
-        "MISE_INSTALL_PATH=<staged-mise> /bin/sh",
+        "MISE_INSTALL_PATH='<staged-mise>' /bin/sh",
         "self-update --yes --no-plugins",
         "reshim --force",
         "HOMEBREW_NO_AUTOREMOVE=1 /opt/homebrew/bin/brew uninstall --formula --force mise",
@@ -438,6 +438,22 @@ fn modules_and_packages_commands_return_machine_readable_rows() {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("packages JSON array");
     assert_eq!(rows[0]["spec"], "brew:bat", "{out}");
     assert_eq!(rows[0]["declared_by"][0], "terminal", "{out}");
+}
+
+#[test]
+fn verify_without_json_queries_status_once() {
+    let backend = std::sync::Arc::new(MockBackend::new().with_status_differs(false));
+    let (code, _out) = run_with(backend.clone(), &["emc", "-E", "terminal", "verify"]);
+    assert_eq!(code, EXIT_PARTIAL, "fixture reports pending changes");
+    let status_calls = backend
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, MockCall::Status))
+        .count();
+    assert_eq!(
+        status_calls, 1,
+        "verify renders the report it already fetched"
+    );
 }
 
 #[test]

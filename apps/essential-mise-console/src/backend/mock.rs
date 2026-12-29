@@ -48,6 +48,7 @@ pub struct MockBackend {
     packages_error: Option<String>,
     log_lines: Vec<String>,
     origins: HashMap<ResId, Vec<String>>,
+    absent_origins: std::collections::HashSet<ResId>,
     fail: Option<ApplyPhase>,
     apply_delay: std::time::Duration,
     authentication_required: bool,
@@ -94,6 +95,7 @@ impl MockBackend {
             packages_error: None,
             log_lines: Vec::new(),
             origins: HashMap::new(),
+            absent_origins: std::collections::HashSet::new(),
             fail: None,
             apply_delay: std::time::Duration::from_millis(25),
             authentication_required: false,
@@ -213,6 +215,18 @@ impl MockBackend {
         );
         self
     }
+
+    /// Add a canned origin entry whose declaration asks for removal.
+    pub fn with_absent_origin(mut self, kind: &str, name: &str, envs: &[&str]) -> Self {
+        let id = ResId {
+            kind: kind.to_string(),
+            name: name.to_string(),
+        };
+        self.origins
+            .insert(id.clone(), envs.iter().map(|e| e.to_string()).collect());
+        self.absent_origins.insert(id);
+        self
+    }
 }
 
 impl Default for MockBackend {
@@ -273,7 +287,7 @@ impl Backend for MockBackend {
                 manager: id.kind.clone(),
                 name: id.name.clone(),
                 state: "missing".to_string(),
-                absent: false,
+                absent: self.absent_origins.contains(id),
                 requested_version: None,
                 installed_version: None,
                 display_name: None,

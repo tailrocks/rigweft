@@ -118,14 +118,17 @@ pub struct App {
     theme: Theme,
 }
 
-/// Read the saved module selection from `miserc.local.toml` (or
-/// `miserc.toml`) when present.
-fn saved_selection(config_dir: &Path) -> Result<Option<Vec<String>>, BackendError> {
-    #[derive(Default, serde::Deserialize)]
-    struct Miserc {
-        #[serde(default)]
-        env: Option<Vec<String>>,
-    }
+#[derive(Default, serde::Deserialize)]
+struct Miserc {
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    env_sets: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Read `miserc.local.toml` then `miserc.toml` in precedence order.
+fn read_miserc(config_dir: &Path) -> Result<Vec<Miserc>, BackendError> {
+    let mut docs = Vec::new();
     for name in ["miserc.local.toml", "miserc.toml"] {
         let path = config_dir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -133,9 +136,31 @@ fn saved_selection(config_dir: &Path) -> Result<Option<Vec<String>>, BackendErro
         };
         let doc: Miserc = toml::from_str(&text)
             .map_err(|e| BackendError::Parse(format!("{}: {e}", path.display())))?;
-        return Ok(doc.env);
+        docs.push(doc);
     }
-    Ok(None)
+    Ok(docs)
+}
+
+/// Expand named environment sets from the miserc files by one level, matching
+/// mise: a set cannot contain another set, and duplicates keep their first
+/// position.
+fn expand_env_sets(
+    list: &[String],
+    sets: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for name in list {
+        if let Some(members) = sets.get(name) {
+            for member in members {
+                if !expanded.contains(member) {
+                    expanded.push(member.clone());
+                }
+            }
+        } else if !expanded.contains(name) {
+            expanded.push(name.clone());
+        }
+    }
+    expanded
 }
 
 /// Selection source precedence: `-E` flags, `MISE_ENV`, then
@@ -159,8 +184,7 @@ fn select_modules(
     mise_env: Option<&str>,
     envs: &[ModuleInfo],
 ) -> Result<Vec<String>, BackendError> {
-    let known: std::collections::HashSet<&str> =
-        envs.iter().map(|module| module.name.as_str()).collect();
+    let docs = read_miserc(config_dir)?;
     let requested = crate::cli::resolve_envs(requested_envs);
     let source: Option<Vec<String>> = if !requested.is_empty() {
         Some(requested)
@@ -174,17 +198,22 @@ fn select_modules(
                 .collect(),
         )
     } else {
-        saved_selection(config_dir)?
+        docs.iter().find_map(|doc| doc.env.clone())
     };
+    let mut sets = std::collections::BTreeMap::new();
+    for doc in &docs {
+        for (name, members) in &doc.env_sets {
+            sets.entry(name.clone()).or_insert_with(|| members.clone());
+        }
+    }
     Ok(match source {
-        Some(list) => envs
-            .iter()
-            .filter(|module| {
-                list.iter()
-                    .any(|name| name == &module.name && known.contains(name.as_str()))
-            })
-            .map(|module| module.name.clone())
-            .collect(),
+        Some(list) => {
+            let expanded = expand_env_sets(&list, &sets);
+            envs.iter()
+                .filter(|module| expanded.iter().any(|name| name == &module.name))
+                .map(|module| module.name.clone())
+                .collect()
+        }
         None => envs.iter().map(|module| module.name.clone()).collect(),
     })
 }
@@ -421,7 +450,15 @@ impl App {
                 }
                 Outcome::Changed
             }
-            ModuleAction::None => out,
+            ModuleAction::None => {
+                if out == Outcome::Changed {
+                    self.save_note = None;
+                    if let Screen::Modules(owner) = &mut self.screen {
+                        owner.set_save_note(None);
+                    }
+                }
+                out
+            }
         })
     }
 
@@ -698,8 +735,12 @@ impl App {
     }
 
     fn enter_apply(&mut self) {
-        let (keep, skipped) = match &self.screen {
-            Screen::Packages(owner) => (owner.state.install_specs(), owner.state.skipped_specs()),
+        let (keep, skipped, packages_all) = match &self.screen {
+            Screen::Packages(owner) => (
+                owner.state.install_specs(),
+                owner.state.skipped_specs(),
+                owner.state.has_kept_removal(),
+            ),
             _ => return,
         };
         if self.package_recovery.is_some() && self.reapplying {
@@ -717,7 +758,7 @@ impl App {
             request.keep = keep;
             request.run_base = false;
             request.full_bootstrap = false;
-            request.packages_all = false;
+            request.packages_all = packages_all;
             self.prepare_apply(request);
             return;
         }
@@ -732,7 +773,7 @@ impl App {
             update: false,
             upgrade: true,
             full_bootstrap,
-            packages_all: false,
+            packages_all,
             prompt_secrets: false,
             dry_run: false,
         };

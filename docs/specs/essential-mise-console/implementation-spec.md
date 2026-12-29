@@ -26,8 +26,10 @@ librarian, CLI designer, TUI designer, TUI engineer) re-verified against live
 
 **Review round 2026-11-05** (all five roles vs live sources; every finding below
 is integrated into the body): badges must come from `status --json`, not `plan`
-(dotfile/repo/hook drift is invisible to plan); empty keep-list must skip phase 2
-(bare `packages apply` means *all*); installation needs terminal-owned `sudo -v`
+(dotfile/repo/hook drift is invisible to plan); a normal apply runs one full
+`mise bootstrap`, while split mode skips phase 2 when the keep-list is empty
+unless removals or retry need a bare `packages apply` (which means *all*);
+installation needs terminal-owned `sudo -v`
 authentication before the TUI and a noninteractive keepalive during S3;
 `packages --manager` is console-side (no `-m` on `packages status`); partial-apply
 exit is 3, not 2 (2 already means plan would-change); `--only`/`--skip` are
@@ -65,7 +67,8 @@ emc [--mise PATH] [--config-dir DIR] [-E/--env …] [-y/--yes] [-v…|-q] <CMD>
   apply [-E …] [--skip PART,…] [--only PART,…] [-m M] [PKG…]
         [--update] [--upgrade] [-n/--dry-run] [-y]
         # --only/--skip mutually exclusive (clap conflicts_with, observed);
-        # empty keep-list skips phase 2 — never bare `packages apply` (= all)
+        # no PKG and no --manager runs one full bootstrap (all packages);
+        # split mode skips phase 2 without PKG unless removals ask for bare apply
   status [-E …] [-J/--json] [--missing]
   verify [-E …] [--json]                   # status --json + plan per env;
                                            # `foundation doctor` as hint only
@@ -80,10 +83,13 @@ emc [--mise PATH] [--config-dir DIR] [-E/--env …] [-y/--yes] [-v…|-q] <CMD>
 - No-args: TUI modules screen when tty; explicit subcommand required when piped
   (fail-closed — deliberate new behavior, not a mirror: the original bash prompt
   silently proceeds with nothing selected on non-tty).
-- `apply` = phase 1 `bootstrap --skip packages [parts]` then phase 2
-  `packages apply [PKG…]` (`manager:package` form, e.g. `brew:jq`; omitted names
-  = deselected, config untouched; empty keep-list skips phase 2 entirely —
-  bare `packages apply` defaults to *every* package, observed). Defaults
+- `apply` without `PKG` or `--manager` runs one full `mise bootstrap` (all
+  packages, hooks, upgrades). With `PKG` or `--manager`, phase 1 runs
+  `bootstrap --skip packages [parts]` then phase 2 runs `packages apply
+  [PKG…]` (`manager:package` form, e.g. `brew:jq`; omitted names = deselected,
+  config untouched; an empty keep-list skips phase 2 unless a kept
+  `state = "absent"` removal or package retry needs a bare `packages apply`,
+  which defaults to *every* package, observed). Defaults
   `--upgrade --update` (matches `bootstrap.sh` step 6) with toggles. Part vocabulary for `--only/--skip`:
   `plugins,packages,accounts,files,services,firewall,compose,repos,dotfiles,`
   `mise-shell-activate,macos-defaults,macos-launchd-agents,linux-systemd-units,`
@@ -184,8 +190,9 @@ Rerun-command formatting is the shared module (same as S4 drift notes).
 over the terminal. The worker validates with `sudo -n -v` and never prompts
 behind the alternate screen. A 60-second sudo keepalive runs until the worker
 finishes or cancellation completes.
-The worker runs phase 1 then phase 2 (skipped when keep-list is empty) and
-streams `ApplyLine` values through `ExternalSender::send`. The UI drains them
+The worker runs one full bootstrap or phase 1 then phase 2 (skipped when the
+split keep-list is empty unless `packages_all` is set) and streams `ApplyLine`
+values through `ExternalSender::send`. The UI drains them
 per frame and bounds the queue at the sender. `Esc` and `Ctrl-C` open the
 destructive cancellation dialog. Confirmation kills the active child and waits
 for worker cleanup before showing `Apply cancelled`. Enter then opens S4.
@@ -265,7 +272,7 @@ mirror: the framework's `with_external` builder hook and the
 |---|---|---|---|
 | 1 | Fresh-Mac run (stages 1–6) | P1 | `setup` orchestrates the stages, then opens module select |
 | 2 | Category multi-select, search, skip | P1 | S1, modules parsed from the `#:` headers, badges from `status --json` |
-| 3 | Per-package deselect, grouped | P1 | S2 checklist; empty keep-list skips phase 2 |
+| 3 | Per-package deselect, grouped | P1 | S2 checklist; normal apply is one full bootstrap, split skips an empty package phase unless removals ask for bare apply |
 | 4 | Dry-run preview before apply | P1 | `-n` in CLI and TUI |
 | 5 | Apply, live log, native part order | P1 | S3 sudo pre-flight + two-phase worker |
 | 6 | `--upgrade` vs missing-only vs `--update` | P1 | Separate toggles, defaults on |

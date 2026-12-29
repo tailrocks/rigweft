@@ -49,6 +49,12 @@ impl ConfigSource {
                         "\"{input}\" has an unsupported query; only ?ref=<branch> is supported"
                     ));
                 };
+                if value.contains('%') {
+                    return Err(format!(
+                        "\"{input}\" percent-encodes its ref; use the branch name directly, \
+                         for example ?ref=feature/one"
+                    ));
+                }
                 if value.is_empty()
                     || value.contains('?')
                     || value.contains('&')
@@ -255,8 +261,13 @@ mod tests {
         assert_eq!(s.base_url(), "https://github.com/OWNER/REPO.git");
         assert_eq!(s.ref_name.as_deref(), Some("laptop"));
         assert!(s.matches_origin("git@github.com:owner/repo.git"));
-        let url = parse("https://github.com/OWNER/REPO?ref=feature%2Fone");
-        assert_eq!(url.url, "https://github.com/OWNER/REPO?ref=feature%2Fone");
+        let url = parse("https://github.com/OWNER/REPO?ref=feature/one");
+        assert_eq!(url.url, "https://github.com/OWNER/REPO?ref=feature/one");
+        assert_eq!(url.ref_name.as_deref(), Some("feature/one"));
+        assert!(
+            ConfigSource::parse("https://github.com/OWNER/REPO?ref=feature%2Fone").is_err(),
+            "percent-encoded refs are rejected instead of passed undecoded to git"
+        );
         assert!(ConfigSource::parse("OWNER/REPO?other=1").is_err());
         assert!(ConfigSource::parse("OWNER/REPO?ref=").is_err());
         assert!(ConfigSource::parse("OWNER/REPO?ref=a b").is_err());

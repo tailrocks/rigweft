@@ -479,6 +479,25 @@ fn step2_space_skips_a_package_this_time_and_the_apply_leaves_it_out() {
 }
 
 #[test]
+fn step2_kept_absent_removals_request_a_bare_packages_apply() {
+    let backend = MockBackend::new()
+        .with_origin("brew", "jq", &["alpha"])
+        .with_absent_origin("brew", "old", &["alpha"]);
+    let probe = backend.clone();
+    let mut app = mock_app_with(backend);
+    to_review(&mut app);
+    app.handle_key(&char_key(' '));
+    app.handle_key(&key(KeyCode::Enter));
+    assert_eq!(app.screen_name(), "apply");
+    let request = &probe.requests()[0];
+    assert!(
+        request.packages_all,
+        "a kept removal uses bare packages apply: {request:?}"
+    );
+    assert_eq!(request.keep, vec!["brew:old"]);
+}
+
+#[test]
 fn step2_esc_goes_back_keeping_the_selection_and_q_exits_zero() {
     let mut app = mock_app();
     app.handle_key(&char_key('a'));
@@ -1731,6 +1750,49 @@ fn selection_precedence_reads_miserc_local_then_mise_env_then_cli() {
     );
     std::fs::write(dir.join("miserc.local.toml"), "env = []\n").expect("write local");
     assert!(select_modules(&dir, &[], None, &envs).unwrap().is_empty());
+}
+
+#[test]
+fn saved_selection_skips_a_local_file_without_env_and_expands_env_sets() {
+    let dir = unique_test_dir("selection-local");
+    write_manifest(
+        &dir,
+        &[("alpha", "First module"), ("beta", "Second module")],
+    );
+    let envs = vec![
+        ModuleInfo {
+            name: "alpha".into(),
+            description: "First".into(),
+        },
+        ModuleInfo {
+            name: "beta".into(),
+            description: "Second".into(),
+        },
+    ];
+    std::fs::write(dir.join("miserc.toml"), "env = [\"alpha\"]\n").expect("write shared");
+    std::fs::write(dir.join("miserc.local.toml"), "# local overrides only\n").expect("write local");
+    assert_eq!(
+        select_modules(&dir, &[], None, &envs).unwrap(),
+        vec!["alpha".to_string()]
+    );
+    std::fs::write(
+        dir.join("miserc.toml"),
+        "[env_sets]\nwork = [\"alpha\", \"beta\"]\n",
+    )
+    .expect("write env sets");
+    std::fs::write(dir.join("miserc.local.toml"), "env = [\"work\"]\n").expect("write local");
+    assert_eq!(
+        select_modules(&dir, &[], None, &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &[], Some("work"), &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(
+        select_modules(&dir, &["work".to_string()], None, &envs).unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
 }
 
 #[test]

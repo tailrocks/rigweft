@@ -94,7 +94,8 @@ pub enum Commands {
         #[arg(short = 'j', long = "jobs", value_name = "JOBS")]
         jobs: Option<u64>,
     },
-    /// Two-phase apply: base parts, then `packages apply <kept…>`.
+    /// Apply configuration and packages. Without PKG or `--manager`, runs one
+    /// full `mise bootstrap` with every package and upgrades unless disabled.
     Apply {
         /// Skip these parts in phase 1 (comma-separated).
         #[arg(long, value_delimiter = ',', conflicts_with = "only_parts")]
@@ -105,7 +106,9 @@ pub enum Commands {
         /// Only apply packages for this manager (phase-2 passthrough).
         #[arg(short = 'm', long = "manager", value_name = "M")]
         manager: Option<String>,
-        /// Kept packages as `manager:package`; empty skips phase 2.
+        /// Kept packages as `manager:package`. With none and no `--manager`,
+        /// runs one full `mise bootstrap` including all packages; with packages
+        /// or a manager, phase 1 skips packages and phase 2 applies them.
         #[arg(value_name = "PKG")]
         packages: Vec<String>,
         /// Refresh package manager metadata and update repositories (off unless passed).
@@ -580,27 +583,7 @@ fn run_status(
             serde_json::to_string_pretty(&status_json(&report)).expect("status serializes")
         );
     } else {
-        for area in &report.areas {
-            let health = match area.health() {
-                crate::status::Health::UpToDate => "ok",
-                crate::status::Health::NeedsChanges => "needs changes",
-                crate::status::Health::Unknown => "unknown",
-                crate::status::Health::Skipped => "skipped",
-            };
-            let _ = writeln!(
-                out,
-                "{}: {} ({} entries)",
-                area.key.label(),
-                health,
-                area.total()
-            );
-            for entry in area.changes() {
-                let _ = writeln!(out, "  {}: {} -> {}", entry.item, entry.now, entry.wanted);
-            }
-            for entry in area.unrecognized() {
-                let _ = writeln!(out, "  {}: could not check ({})", entry.item, entry.now);
-            }
-        }
+        write_status_report(&report, out);
     }
     if missing && !report.needs_changes().is_empty() {
         EXIT_ERROR
@@ -655,10 +638,7 @@ fn run_verify(
             serde_json::to_string_pretty(&doc).expect("verify serializes")
         );
     } else {
-        let status_code = run_status(backend, cli, false, false, out);
-        if status_code != EXIT_OK {
-            return status_code;
-        }
+        write_status_report(&report, out);
         eprintln!(
             "hint: run `{}` to check the login shell",
             verify_hint(&envs)
@@ -671,6 +651,30 @@ fn run_verify(
         })
         && !plan.entries.iter().any(|entry| entry.action.is_change());
     if healthy { EXIT_OK } else { EXIT_PARTIAL }
+}
+
+fn write_status_report(report: &crate::status::StatusReport, out: &mut dyn std::io::Write) {
+    for area in &report.areas {
+        let health = match area.health() {
+            crate::status::Health::UpToDate => "ok",
+            crate::status::Health::NeedsChanges => "needs changes",
+            crate::status::Health::Unknown => "unknown",
+            crate::status::Health::Skipped => "skipped",
+        };
+        let _ = writeln!(
+            out,
+            "{}: {} ({} entries)",
+            area.key.label(),
+            health,
+            area.total()
+        );
+        for entry in area.changes() {
+            let _ = writeln!(out, "  {}: {} -> {}", entry.item, entry.now, entry.wanted);
+        }
+        for entry in area.unrecognized() {
+            let _ = writeln!(out, "  {}: could not check ({})", entry.item, entry.now);
+        }
+    }
 }
 
 fn verify_hint(envs: &[String]) -> String {
@@ -897,8 +901,9 @@ fn run_plan(
     }
 }
 
-/// `apply`: two-phase apply with exit mapping 0 ok / 1 failed / 3 partial
-/// (phase 1 ok, phase 2 failed). `--dry-run` previews and never spawns.
+/// `apply`: one full bootstrap or a split two-phase apply, with exit mapping
+/// 0 ok / 1 failed / 3 partial (phase 1 ok, phase 2 failed). `--dry-run`
+/// previews and never spawns.
 #[allow(clippy::too_many_arguments)]
 fn run_apply(
     backend: &std::sync::Arc<dyn Backend>,
@@ -915,14 +920,14 @@ fn run_apply(
 ) -> u8 {
     let envs = resolve_envs(&cli.env);
     let keep: Vec<String> = packages.to_vec();
-    if !dry_run && !cli.yes && !confirm(&envs, &keep) {
+    let full_bootstrap = keep.is_empty() && manager.is_none();
+    if !dry_run && !cli.yes && !confirm(&envs, &keep, full_bootstrap, manager, upgrade) {
         return EXIT_ERROR;
     }
     if !dry_run && let Err(e) = backend.authenticate() {
         eprintln!("essential-mise-console: apply cannot start: {e}");
         return EXIT_ERROR;
     }
-    let full_bootstrap = keep.is_empty() && manager.is_none();
     let req = ApplyRequest {
         envs,
         keep,
@@ -991,14 +996,52 @@ fn checkpoint_after_success(lines: &[String], out: &mut dyn std::io::Write) -> u
     decision.code
 }
 
+/// The confirmation line for a mutating apply, naming what the apply will do.
+fn confirm_prompt(
+    envs: &[String],
+    keep: &[String],
+    full_bootstrap: bool,
+    manager: Option<&str>,
+    upgrade: bool,
+) -> String {
+    let mode = if full_bootstrap {
+        if upgrade {
+            "full bootstrap: all packages, upgrading installed packages".to_string()
+        } else {
+            "full bootstrap: all packages, no upgrades".to_string()
+        }
+    } else if let Some(manager) = manager {
+        format!(
+            "packages for manager {manager}, {} kept{}",
+            keep.len(),
+            if upgrade { ", upgrades on" } else { "" }
+        )
+    } else if keep.is_empty() {
+        "no package changes".to_string()
+    } else {
+        format!(
+            "{} package{} kept{}",
+            keep.len(),
+            if keep.len() == 1 { "" } else { "s" },
+            if upgrade { ", upgrades on" } else { "" }
+        )
+    };
+    format!("Apply to [{}] ({mode})? [y/N] ", envs.join(","))
+}
+
 /// Confirm a mutating apply on stderr/stdin. Anything but `y`/`yes` aborts.
-fn confirm(envs: &[String], keep: &[String]) -> bool {
+fn confirm(
+    envs: &[String],
+    keep: &[String],
+    full_bootstrap: bool,
+    manager: Option<&str>,
+    upgrade: bool,
+) -> bool {
     use std::io::Write as _;
     let _ = write!(
         std::io::stderr(),
-        "Apply to [{}] ({} packages kept)? [y/N] ",
-        envs.join(","),
-        keep.len()
+        "{}",
+        confirm_prompt(envs, keep, full_bootstrap, manager, upgrade)
     );
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -1011,6 +1054,20 @@ fn confirm(envs: &[String], keep: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_prompt_names_full_bootstrap_packages_and_upgrades() {
+        let envs = vec!["terminal".to_string()];
+        let full = confirm_prompt(&envs, &[], true, None, true);
+        assert!(full.contains("full bootstrap"), "{full}");
+        assert!(full.contains("all packages"), "{full}");
+        assert!(full.contains("upgrading"), "{full}");
+        let split = confirm_prompt(&envs, &["brew:jq".to_string()], false, None, true);
+        assert!(split.contains("1 package kept"), "{split}");
+        assert!(!split.contains("full bootstrap"), "{split}");
+        let manager = confirm_prompt(&envs, &[], false, Some("brew"), false);
+        assert!(manager.contains("manager brew"), "{manager}");
+    }
 
     #[test]
     fn resolve_envs_splits_commas_and_repeats() {

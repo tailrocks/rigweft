@@ -134,10 +134,22 @@ impl SetupCommand {
     }
 }
 
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@%+".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 impl std::fmt::Display for SetupCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (key, value) in &self.env {
-            write!(f, "{key}={value} ")?;
+            write!(f, "{key}={} ", shell_word(value))?;
         }
         write!(f, "{}", self.program)?;
         for a in &self.args {
@@ -174,6 +186,20 @@ fn probe_command(url: &str) -> SetupCommand {
         program: "/usr/bin/git".to_string(),
         args: vec!["ls-remote".to_string(), url.to_string()],
     }
+}
+
+/// Probe that a branch exists before adoption clones it, so a tag or missing
+/// branch fails without leaving a detached checkout in the config directory.
+fn branch_probe_command(url: &str, ref_name: &str) -> SetupCommand {
+    let mut command = probe_command(url);
+    command.args = vec![
+        "ls-remote".to_string(),
+        "--exit-code".to_string(),
+        "--heads".to_string(),
+        url.to_string(),
+        format!("refs/heads/{ref_name}"),
+    ];
+    command
 }
 
 fn repository_access_stage(cfg: &SetupConfig) -> SetupStage {
@@ -264,26 +290,31 @@ fn adopt_stage(cfg: &SetupConfig) -> SetupStage {
     let source = cfg.source.as_ref();
     let url = source.map_or("<--config>", |source| source.base_url());
     let ref_name = source.and_then(|source| source.ref_name.as_deref());
+    let mut commands = Vec::new();
+    if let Some(ref_name) = ref_name {
+        commands.push(branch_probe_command(url, ref_name));
+    }
+    commands.push(SetupCommand {
+        env: vec![
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            (
+                "GIT_SSH_COMMAND".to_string(),
+                "ssh -o BatchMode=yes -o ConnectTimeout=10".to_string(),
+            ),
+        ],
+        program: "/usr/bin/git".to_string(),
+        args: git_clone_args(url, ref_name, &cfg.config_dir),
+    });
     SetupStage {
         number: 5,
         title: "Adopt your configuration repository".to_string(),
-        detail: "Runs only when the config dir is missing or empty; clones the repository \
-                 with git into the config dir, without running any bootstrap part, then \
-                 validates the worktree, origin, and requested branch. Uncommitted changes \
-                 are allowed; headers and min_console are enforced before stage 6 applies \
-                 base modules."
+        detail: "Runs only when the config dir is missing or empty; when ?ref= names a \
+                 branch, checks that branch exists first, then clones the repository with \
+                 git into the config dir, without running any bootstrap part, and validates \
+                 the worktree, origin, and requested branch. Uncommitted changes are allowed; \
+                 headers and min_console are enforced before stage 6 applies base modules."
             .to_string(),
-        commands: vec![SetupCommand {
-            env: vec![
-                ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
-                (
-                    "GIT_SSH_COMMAND".to_string(),
-                    "ssh -o BatchMode=yes -o ConnectTimeout=10".to_string(),
-                ),
-            ],
-            program: "/usr/bin/git".to_string(),
-            args: git_clone_args(url, ref_name, &cfg.config_dir),
-        }],
+        commands,
     }
 }
 
@@ -784,6 +815,17 @@ fn execute_setup_plan(
                     ),
                 ));
             }
+            if let Some(ref_name) = source.ref_name.as_deref()
+                && !probe_branch(source.base_url(), ref_name)
+            {
+                return Err((
+                    5,
+                    format!(
+                        "No branch named {ref_name} at {}; --config ?ref= accepts branch names only.",
+                        source.base_url()
+                    ),
+                ));
+            }
             if let Some(parent) = dir.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -1083,12 +1125,12 @@ fn capture_git_origin(dir: &std::path::Path) -> Result<String, String> {
     .map(|s| s.trim().to_string())
 }
 
-/// Probe a repository without ever prompting for credentials, with a
+/// Run a read-only git probe without ever prompting for credentials, with a
 /// deadline so an unreachable SSH host cannot hang setup.
-fn probe_repository(url: &str) -> bool {
+fn run_git_probe(args: &[&str]) -> bool {
     let mut command = std::process::Command::new("/usr/bin/git");
     command
-        .args(["ls-remote", url])
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
@@ -1122,6 +1164,17 @@ fn probe_repository(url: &str) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// Probe a repository without ever prompting for credentials.
+fn probe_repository(url: &str) -> bool {
+    run_git_probe(&["ls-remote", url])
+}
+
+/// Probe that a named branch exists without prompting for credentials.
+fn probe_branch(url: &str, ref_name: &str) -> bool {
+    let pattern = format!("refs/heads/{ref_name}");
+    run_git_probe(&["ls-remote", "--exit-code", "--heads", url, &pattern])
 }
 
 /// Run an interactive command with the terminal attached.
@@ -1263,7 +1316,7 @@ mod tests {
     #[test]
     fn github_https_access_stage_probes_then_falls_back_to_gh() {
         let plan = setup_plan(&cfg(Some("OWNER/REPO")));
-        let probe = "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git";
+        let probe = "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote https://github.com/OWNER/REPO.git";
         assert_eq!(
             commands(&plan[3]),
             [
@@ -1281,7 +1334,7 @@ mod tests {
         assert_eq!(
             commands(&plan[3]),
             [
-                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git ls-remote git@github.com:OWNER/REPO.git"
+                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote git@github.com:OWNER/REPO.git"
             ]
         );
     }
@@ -1301,9 +1354,13 @@ mod tests {
         let plan = setup_plan(&cfg(Some("OWNER/REPO?ref=laptop")));
         assert_eq!(
             commands(&plan[3])[0],
-            "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git ls-remote https://github.com/OWNER/REPO.git"
+            "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote https://github.com/OWNER/REPO.git"
         );
-        assert!(commands(&plan[4])[0].contains(
+        assert_eq!(
+            commands(&plan[4])[0],
+            "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git ls-remote --exit-code --heads https://github.com/OWNER/REPO.git refs/heads/laptop"
+        );
+        assert!(commands(&plan[4])[1].contains(
             "/usr/bin/git clone --branch laptop -- https://github.com/OWNER/REPO.git /cfg"
         ));
     }
@@ -1314,7 +1371,7 @@ mod tests {
         assert_eq!(
             commands(&plan[4]),
             [
-                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10 /usr/bin/git clone -- https://github.com/OWNER/REPO.git /cfg"
+                "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10' /usr/bin/git clone -- https://github.com/OWNER/REPO.git /cfg"
             ]
         );
     }
